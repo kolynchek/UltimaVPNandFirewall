@@ -75,6 +75,8 @@ def apply():
         worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'])
     else:
         subprocess.run(['/usr/libexec/beryl-fw','stop'])
+        if not cfg['profiles']:
+            (P/'last-good.gz').unlink(missing_ok=True)
         for f in D.glob('*.json'): f.unlink()
         (D/'armed').unlink(missing_ok=True)
 class Handler(BaseHTTPRequestHandler):
@@ -142,6 +144,7 @@ def stop(*args):
 signal.signal(signal.SIGTERM,stop)
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(P/'cert',P/'key')
+apply()
 while True:
     addr=subprocess.getoutput('uci -q get network.lan.ipaddr').split('/')[0]
     if addr and addr!='0.0.0.0':
@@ -152,7 +155,6 @@ while True:
     time.sleep(5)
 server.socket=ctx.wrap_socket(server.socket,server_side=True,do_handshake_on_connect=False)
 Handler.timeout=8
-apply()
 server.serve_forever()
 BERYL_EOF
 cat > "$W/data/usr/libexec/beryl.html" <<'BERYL_EOF'
@@ -322,7 +324,7 @@ def whitelist():
     return {'domains':domains,'ip':[str(n) for n in nets],'addresses':count}
 def config(db,server):
     return {'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':10808,'protocol':'socks','settings':{'udp':True}},{'listen':'127.0.0.1','port':12345,'protocol':'dokodemo-door','settings':{'network':'tcp,udp','followRedirect':True},'streamSettings':{'sockopt':{'tproxy':'tproxy'}},'sniffing':{'enabled':True,'destOverride':['http','tls','quic'],'routeOnly':True}}],'outbounds':[server['proxy'],{'tag':'direct','protocol':'freedom'},{'tag':'block','protocol':'blackhole'}],'routing':{'domainStrategy':'IPOnDemand','rules':[{'type':'field','domain':['domain:max.ru','domain:oneme.ru'],'outboundTag':'direct'},{'type':'field','domain':['full:'+d for d in db['domains']],'outboundTag':'direct'},{'type':'field','ip':db['ip'],'outboundTag':'direct'},{'type':'field','network':'tcp,udp','outboundTag':'proxy'}]}}
-import time, signal
+import time, signal, gzip, hashlib
 def setting(key):
     cfg=json.loads(Path('/etc/beryl/settings').read_text())
     return cfg['profiles'][cfg['current']] if key=='url' else cfg[key]
@@ -330,6 +332,27 @@ def setting(key):
 def status(message,names):
     save('status',dict(time=time.strftime('%d.%m %H:%M'),message=message,names=names))
     (D/'status').chmod(0o600)
+
+cache=Path('/etc/beryl/last-good.gz')
+def identity():
+    return hashlib.sha256(json.dumps([setting('url'),setting('server')]).encode()).hexdigest()
+
+def persist(names,summary):
+    blob=json.dumps([identity(),names,summary,read('active.json')],sort_keys=True,separators=(',',':')).encode()
+    packed=gzip.compress(blob,compresslevel=1,mtime=0)
+    if cache.exists() and cache.read_bytes()==packed:
+        return
+    tmp=cache.with_suffix('.new')
+    with tmp.open('wb') as f:
+        f.write(packed)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(cache)
+
+def arm():
+    if not (D/'armed').exists():
+        subprocess.run(['/usr/libexec/beryl-fw','start'],check=True)
+        (D/'armed').write_text(Path('/proc/uptime').read_text().split()[0])
 
 def main():
     D.mkdir(mode=0o755,exist_ok=True)
@@ -344,7 +367,28 @@ def main():
     signal.signal(signal.SIGTERM,stop)
     def run():
         return subprocess.Popen(['xray','run','-config',str(D/'active.json')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    summary=''
     try:
+        if cache.exists():
+            try:
+                key,oldnames,description,cached=json.loads(gzip.decompress(cache.read_bytes()))
+                if key==identity():
+                    save('active.json',cached)
+                    child=run()
+                    for attempt in range(100):
+                        if child.poll() is not None:
+                            child=None
+                            raise RuntimeError()
+                        if any(':3039 ' in Path('/proc/net/'+proto).read_text() for proto in ('tcp','tcp6')):
+                            break
+                        time.sleep(.1)
+                    arm()
+                    names,summary=oldnames,description
+                    status(summary+' · из памяти',names)
+                    due=time.monotonic()+60 if interval else float('inf')
+                del cached
+            except Exception:
+                due=0
         while True:
             if child and child.poll() is not None:
                 status('Xray остановился',names)
@@ -353,7 +397,7 @@ def main():
                 refresh.unlink(missing_ok=True)
                 phase='подписка'
                 try:
-                    status('Загрузка подписки',names)
+                    status(summary+' · обновление подписки' if child else 'Загрузка подписки',names)
                     entries=subscription(setting('url'))
                     names=[e['name'] for e in entries]
                     phase='номер сервера'
@@ -361,7 +405,7 @@ def main():
                     if not 0<=index<len(entries): raise ValueError()
                     if not entries[index]['proxy']: raise ValueError()
                     phase='белый список'
-                    status('Загрузка списков',names)
+                    status(summary+' · фоновое обновление списков' if child else 'Загрузка списков',names)
                     db=whitelist()
                     cfg=config(db,entries[index])
                     cfg['inbounds']=cfg['inbounds'][1:]
@@ -371,7 +415,7 @@ def main():
                     subprocess.run(['xray','run','-test','-config',str(D/'next.json')],check=True,timeout=90,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     phase='запуск Xray'
                     active=D/'active.json'
-                    if not child or active.read_bytes()!=(D/'next.json').read_bytes():
+                    if not child or read('active.json')!=cfg:
                         if child:
                             child.terminate()
                             child.wait()
@@ -386,15 +430,17 @@ def main():
                                 child=run()
                             raise RuntimeError()
                         (D/'previous.json').unlink(missing_ok=True)
-                    if not (D/'armed').exists():
-                        phase='маршрутизация'
-                        subprocess.run(['/usr/libexec/beryl-fw','start'],check=True)
-                        (D/'armed').touch()
-                    status(f"Работает · №{index+1} · {len(db['domains'])} доменов · {db['addresses']} IP",names)
+                    phase='маршрутизация'
+                    arm()
+                    summary=f"Работает · №{index+1} · {len(db['domains'])} доменов · {db['addresses']} IP"
+                    phase='сохранение на следующий запуск'
+                    persist(names,summary)
+                    status(summary+' · обновлено',names)
+                    del cfg,db
                     due=time.monotonic()+interval if interval else float('inf')
                 except Exception:
                     status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
-                    due=time.monotonic()+300 if interval else float('inf')
+                    due=time.monotonic()+60 if interval else float('inf')
             time.sleep(2)
     finally:
         if child and child.poll() is None:
@@ -406,7 +452,7 @@ BERYL_EOF
 chmod 755 "$W/data/etc/init.d/beryl" "$W/data/usr/libexec/beryl-fw"
 cat > "$W/control/control" <<'CTL'
 Package: beryl-vpn
-Version: 1.0.1-1
+Version: 1.1.1-1
 Architecture: all
 Maintainer: Beryl VPN
 Depends: python3, xray-core, curl, ca-bundle, openssl-util, ip-full, kmod-nft-tproxy, firewall4
@@ -435,7 +481,7 @@ chmod 755 "$W/control/postinst" "$W/control/prerm"
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$W/data" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-pkg=/tmp/beryl-vpn_1.0.1-1_all.ipk
+pkg=/tmp/beryl-vpn_1.1.1-1_all.ipk
 tar -C "$W" -czf "$pkg" ./debian-binary ./control.tar.gz ./data.tar.gz
 echo "$pkg"
 case "${1:-}" in
