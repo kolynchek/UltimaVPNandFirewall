@@ -25,9 +25,41 @@ def fetch(u):
     v=urlsplit(u)
     if v.scheme!='https' or not v.hostname or v.username or v.password: raise ValueError('HTTPS required')
     return subprocess.check_output(['curl','-fsS','--proto','=https','--max-time','120','--max-filesize','20000000','--config','-'],input=('url = '+json.dumps(u)+'\n').encode())
+def json_subscription(raw):
+    entries=json.loads(raw)
+    if not isinstance(entries,list) or not 1<=len(entries)<=100:
+        raise ValueError('Expected JSON array of server configurations')
+    result=[]
+    for i,entry in enumerate(entries):
+        try:
+            proxy,=[o for o in entry['outbounds'] if o.get('tag')=='proxy']
+            if proxy['protocol']!='vless' or set(proxy)-{'tag','protocol','settings','streamSettings','mux'}:
+                raise ValueError()
+            e,=proxy['settings']['vnext']
+            user,=e['users']
+            uuid.UUID(user['id'])
+            if type(e['port']) is not int or not 1<=e['port']<=65535 or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',e['address']):
+                raise ValueError()
+            try: addr=ipaddress.ip_address(e['address'])
+            except ValueError:
+                if '.' not in e['address'] or e['address'].lower().rstrip('.').endswith(('.local','.lan','.localhost','.internal')) or re.fullmatch(r'[0-9.]+',e['address']): raise ValueError()
+            else:
+                if not addr.is_global or addr.is_multicast: raise ValueError()
+            stream=proxy['streamSettings']
+            if stream['security']!='reality' or stream['network'] not in ('tcp','raw','grpc','xhttp','httpupgrade','ws'):
+                raise ValueError()
+            if not all(stream['realitySettings'].get(k) for k in ('serverName','publicKey','fingerprint')):
+                raise ValueError()
+            if set(stream)-{'network','security','realitySettings','tcpSettings','rawSettings','grpcSettings','xhttpSettings','httpupgradeSettings','wsSettings','finalmask'} or len(json.dumps(proxy))>16000:
+                raise ValueError()
+            result.append({'name':str(entry.get('remarks','Server '+str(i+1)))[:200],'proxy':proxy})
+        except (ValueError,KeyError,TypeError,AttributeError):
+            raise ValueError('Unsupported JSON outbound at server '+str(i+1)) from None
+    return result
 def subscription(u):
     raw=fetch(u).strip()
     if raw.startswith(b'\xef\xbb\xbf'): raw=raw[3:].strip()
+    if raw.startswith(b'['): return json_subscription(raw)
     if raw.startswith(b'vless://'):
         decoded=raw.decode('utf-8')
     else:
@@ -99,7 +131,7 @@ SH
 chmod 755 "$P/usr/bin/ultima"
 cat > "$W/control/control" <<'CTL'
 Package: ultima-gateway
-Version: 0.1.1-alpha
+Version: 0.1.2-alpha
 Architecture: all
 Maintainer: Ultima VPN
 Depends: python3, xray-core, curl, flock
@@ -109,10 +141,10 @@ mkdir -p /root/ultima-packages
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$P" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.1-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
+tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.2-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
 case "${1:-}" in
  --build-only) exit 0;;
- '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.1-alpha_all.ipk;;
+ '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.2-alpha_all.ipk;;
  *) exit 1;;
 esac
 echo 'Preparation only: ultima subscription; ultima whitelist; ultima validate'
