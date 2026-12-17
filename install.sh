@@ -33,25 +33,38 @@ def json_subscription(raw):
     for i,entry in enumerate(entries):
         try:
             proxy,=[o for o in entry['outbounds'] if o.get('tag')=='proxy']
-            if proxy['protocol']!='vless' or set(proxy)-{'tag','protocol','settings','streamSettings','mux'}:
-                raise ValueError()
-            e,=proxy['settings']['vnext']
-            user,=e['users']
-            uuid.UUID(user['id'])
-            if type(e['port']) is not int or not 1<=e['port']<=65535 or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',e['address']):
-                raise ValueError()
+            if set(proxy)!={'tag','protocol','settings','streamSettings'}: raise ValueError()
+            stream=proxy['streamSettings']
+            proto=proxy['protocol']
+            net=stream['network']; sec=stream['security']
+            if (proto,net,sec) not in [('vless','grpc','reality'),('vless','tcp','reality'),('vless','grpc','tls'),('hysteria','hysteria','tls')]: raise ValueError()
+            settings=proxy['settings']
+            if proto=='vless':
+                if set(settings)!={'vnext'}: raise ValueError()
+                e,=settings['vnext']
+                if set(e)!={'address','port','users'}: raise ValueError()
+                user,=e['users']
+                if set(user)-{'id','encryption','flow'} or user.get('encryption')!='none': raise ValueError()
+                uuid.UUID(user['id'])
+            else:
+                e=settings
+                if set(e)!={'address','port','version'}: raise ValueError()
+            if type(e['port']) is not int or not 1<=e['port']<=65535 or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',e['address']): raise ValueError()
             try: addr=ipaddress.ip_address(e['address'])
             except ValueError:
                 if '.' not in e['address'] or e['address'].lower().rstrip('.').endswith(('.local','.lan','.localhost','.internal')) or re.fullmatch(r'[0-9.]+',e['address']): raise ValueError()
             else:
                 if not addr.is_global or addr.is_multicast: raise ValueError()
-            stream=proxy['streamSettings']
-            if stream['security']!='reality' or stream['network'] not in ('tcp','raw','grpc','xhttp','httpupgrade','ws'):
-                raise ValueError()
-            if not all(stream['realitySettings'].get(k) for k in ('serverName','publicKey','fingerprint')):
-                raise ValueError()
-            if set(stream)-{'network','security','realitySettings','tcpSettings','rawSettings','grpcSettings','xhttpSettings','httpupgradeSettings','wsSettings','finalmask'} or len(json.dumps(proxy))>16000:
-                raise ValueError()
+            transport={'grpc':'grpcSettings','tcp':'tcpSettings','hysteria':'hysteriaSettings'}[net]
+            security=sec+'Settings'
+            if set(stream)-{'network','security',transport,security,'finalmask'}: raise ValueError()
+            allowed={'grpcSettings':{'serviceName','authority','mode'},'tcpSettings':set(),'hysteriaSettings':{'version','auth'},'realitySettings':{'serverName','publicKey','shortId','fingerprint'},'tlsSettings':{'serverName','fingerprint','alpn','verifyPeerCertByName'}}
+            for k in (transport,security):
+                if set(stream.get(k,{}))-allowed[k]: raise ValueError()
+            if not stream[security].get('serverName'): raise ValueError()
+            if sec=='reality' and not all(stream[security].get(k) for k in ('publicKey','fingerprint')): raise ValueError()
+            if 'finalmask' in stream and set(stream['finalmask'])-({'quicParams'} if proto=='hysteria' else {'tcp'}): raise ValueError()
+            if len(json.dumps(proxy))>16000: raise ValueError()
             result.append({'name':str(entry.get('remarks','Server '+str(i+1)))[:200],'proxy':proxy})
         except (ValueError,KeyError,TypeError,AttributeError):
             raise ValueError('Unsupported JSON outbound at server '+str(i+1)) from None
@@ -114,12 +127,24 @@ def main():
             if old==db: print('Unchanged'); return
         save('balanced.json',db); print(len(db['domains']),len(db['ip']),db['addresses'])
     elif cmd=='validate':
-        cfg=config(read('balanced.json'),read('servers.json')[0])
-        with tempfile.NamedTemporaryFile(mode='w',suffix='.json') as f:
-            json.dump(cfg,f); f.flush()
-            subprocess.run(['xray','run','-test','-config',f.name],check=True,timeout=60)
-        save('candidate.json',cfg)
-        print('Candidate validated; routing NOT enabled')
+        db=read('balanced.json')
+        servers=read('servers.json')
+        selected=None
+        for i,server in enumerate(servers,1):
+            stream=server['proxy']['streamSettings']
+            # Conservative: old packaged Xray may silently ignore newer fields.
+            if 'finalmask' in stream or server['proxy']['protocol']=='hysteria':
+                print('Server',i,': deferred (requires newer Xray compatibility verification)')
+                continue
+            cfg=config(db,server)
+            with tempfile.NamedTemporaryFile(mode='w',suffix='.json') as f:
+                json.dump(cfg,f); f.flush()
+                p=subprocess.run(['xray','run','-test','-config',f.name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+            print('Server',i,':', 'syntax OK' if p.returncode==0 else 'syntax failed')
+            if p.returncode==0 and selected is None: selected=i
+        if selected is None: raise ValueError('No validated candidate')
+        save('candidate.json',config(db,servers[selected-1]))
+        print('Candidate',selected,'validated; routing NOT enabled')
     else: raise ValueError('Unknown command')
 if __name__=='__main__': main()
 PY
@@ -131,7 +156,7 @@ SH
 chmod 755 "$P/usr/bin/ultima"
 cat > "$W/control/control" <<'CTL'
 Package: ultima-gateway
-Version: 0.1.2-alpha
+Version: 0.1.3-alpha
 Architecture: all
 Maintainer: Ultima VPN
 Depends: python3, xray-core, curl, flock
@@ -141,10 +166,10 @@ mkdir -p /root/ultima-packages
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$P" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.2-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
+tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.3-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
 case "${1:-}" in
  --build-only) exit 0;;
- '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.2-alpha_all.ipk;;
+ '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.3-alpha_all.ipk;;
  *) exit 1;;
 esac
 echo 'Preparation only: ultima subscription; ultima whitelist; ultima validate'
