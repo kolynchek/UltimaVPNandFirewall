@@ -38,7 +38,7 @@ table inet beryl_vpn {
   iifname != "br-lan" return
   fib daddr type local return
   ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
-  meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to :12345 meta mark set meta mark | 0x04000000 accept
+  meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:12345 meta mark set meta mark | 0x04000000 accept
  }
  chain guard {
   type filter hook forward priority -5; policy accept;
@@ -264,8 +264,7 @@ def json_subscription(raw):
             if len(json.dumps(proxy))>16000: raise ValueError('schema check 41')
             result.append({'name':str(entry.get('remarks','Server '+str(i+1)))[:200],'proxy':proxy})
         except (ValueError,KeyError,TypeError,AttributeError) as exc:
-            reason=str(exc) if isinstance(exc,ValueError) and str(exc).startswith(('schema check ','unexpected user fields','invalid encryption type')) else 'invalid field value or missing field'
-            raise ValueError('Unsupported JSON outbound at server '+str(i+1)+': '+reason) from None
+            result.append({'name':'Недоступен — несовместимый формат','proxy':None})
     return result
 def subscription(u):
     raw=fetch(u).strip()
@@ -360,6 +359,7 @@ def main():
                     phase='номер сервера'
                     index=int(setting('server'))-1
                     if not 0<=index<len(entries): raise ValueError()
+                    if not entries[index]['proxy']: raise ValueError()
                     phase='белый список'
                     status('Загрузка списков',names)
                     db=whitelist()
@@ -406,7 +406,7 @@ BERYL_EOF
 chmod 755 "$W/data/etc/init.d/beryl" "$W/data/usr/libexec/beryl-fw"
 cat > "$W/control/control" <<'CTL'
 Package: beryl-vpn
-Version: 1.0.0-1
+Version: 1.0.1-1
 Architecture: all
 Maintainer: Beryl VPN
 Depends: python3, xray-core, curl, ca-bundle, openssl-util, ip-full, kmod-nft-tproxy, firewall4
@@ -435,7 +435,7 @@ chmod 755 "$W/control/postinst" "$W/control/prerm"
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$W/data" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-pkg=/tmp/beryl-vpn_1.0.0-1_all.ipk
+pkg=/tmp/beryl-vpn_1.0.1-1_all.ipk
 tar -C "$W" -czf "$pkg" ./debian-binary ./control.tar.gz ./data.tar.gz
 echo "$pkg"
 case "${1:-}" in

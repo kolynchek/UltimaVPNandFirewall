@@ -43,8 +43,8 @@ cat > "$W/data/www/luci-static/resources/view/beryl.js" <<'END'
 'require rpc';
 'require poll';
 'require ui';
-var state=rpc.declare({object:'beryl',method:'state'});
-var apply=rpc.declare({object:'beryl',method:'apply',params:['name','action','server','interval','url']});
+var state=rpc.declare({nobatch:true,object:'beryl',method:'state'});
+var apply=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['name','action','server','interval','url']});
 return view.extend({
  handleSave:null,handleSaveApply:null,handleReset:null,
  load:function(){return state()},
@@ -90,7 +90,7 @@ END
 chmod 755 "$W/data/usr/libexec/rpcd/beryl"
 cat > "$W/control/control" <<'END'
 Package: luci-app-beryl
-Version: 1.0.0-1
+Version: 1.0.1-1
 Architecture: all
 Maintainer: Beryl VPN
 Depends: luci-base, beryl-vpn
@@ -99,7 +99,7 @@ END
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$W/data" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-pkg=/tmp/luci-app-beryl_1.0.0-1_all.ipk
+pkg=/tmp/luci-app-beryl_1.0.1-1_all.ipk
 tar -C "$W" -czf "$pkg" ./debian-binary ./control.tar.gz ./data.tar.gz
 [ "${1:-}" != --build-only ] || exit 0
 opkg install "$pkg"

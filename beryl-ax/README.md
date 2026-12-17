@@ -39,3 +39,9 @@ sh /tmp/beryl-luci.sh
 ```
 
 Войдите в LuCI заново и откройте «Сеть → Beryl VPN» (/cgi-bin/luci/admin/network/beryl). Укажите название и вставьте HTTPS-ссылку. Обе панели используют одни настройки. Для работы LuCI требуется запущенная служба beryl.
+
+## Изменения 1.0.1
+
+TPROXY явно указывает на 127.0.0.1:12345. Несовместимый узел JSON помечается как недоступный, остальные сохраняют номера. Проверены HTTPS через VPN и прямые соединения с max.ru и ya.ru на GL-MT3000.
+
+Если на GL.iNet даже штатная страница Overview выдаёт No related RPC reply и /ubus/ перенаправляет на HTML, для прошивки с обработчиком admin/ubus можно использовать встроенный RPC LuCI. Сначала запишите исходное значение uci get luci.main.ubuspath. Выполните uci set luci.main.ubuspath=/cgi-bin/luci/admin/ubus и uci commit luci, затем откройте LuCI в новой вкладке.
