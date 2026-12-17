@@ -33,41 +33,43 @@ def json_subscription(raw):
     for i,entry in enumerate(entries):
         try:
             proxy,=[o for o in entry['outbounds'] if o.get('tag')=='proxy']
-            if set(proxy)!={'tag','protocol','settings','streamSettings'}: raise ValueError()
+            if set(proxy)!={'tag','protocol','settings','streamSettings'}: raise ValueError('schema check 9')
             stream=proxy['streamSettings']
             proto=proxy['protocol']
             net=stream['network']; sec=stream['security']
-            if (proto,net,sec) not in [('vless','grpc','reality'),('vless','tcp','reality'),('vless','grpc','tls'),('hysteria','hysteria','tls')]: raise ValueError()
+            if (proto,net,sec) not in [('vless','grpc','reality'),('vless','tcp','reality'),('vless','grpc','tls'),('hysteria','hysteria','tls')]: raise ValueError('schema check 13')
             settings=proxy['settings']
             if proto=='vless':
-                if set(settings)!={'vnext'}: raise ValueError()
+                if set(settings)!={'vnext'}: raise ValueError('schema check 16')
                 e,=settings['vnext']
-                if set(e)!={'address','port','users'}: raise ValueError()
+                if set(e)!={'address','port','users'}: raise ValueError('schema check 18')
                 user,=e['users']
-                if set(user)-{'id','encryption','flow'} or user.get('encryption')!='none': raise ValueError()
+                if set(user)-{'id','encryption','flow'}: raise ValueError('unexpected user fields')
+                if not isinstance(user.get('encryption'),str): raise ValueError('invalid encryption type')
                 uuid.UUID(user['id'])
             else:
                 e=settings
-                if set(e)!={'address','port','version'}: raise ValueError()
-            if type(e['port']) is not int or not 1<=e['port']<=65535 or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',e['address']): raise ValueError()
+                if set(e)!={'address','port','version'}: raise ValueError('schema check 25')
+            if type(e['port']) is not int or not 1<=e['port']<=65535 or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',e['address']): raise ValueError('schema check 26')
             try: addr=ipaddress.ip_address(e['address'])
             except ValueError:
-                if '.' not in e['address'] or e['address'].lower().rstrip('.').endswith(('.local','.lan','.localhost','.internal')) or re.fullmatch(r'[0-9.]+',e['address']): raise ValueError()
+                if '.' not in e['address'] or e['address'].lower().rstrip('.').endswith(('.local','.lan','.localhost','.internal')) or re.fullmatch(r'[0-9.]+',e['address']): raise ValueError('schema check 29')
             else:
-                if not addr.is_global or addr.is_multicast: raise ValueError()
+                if not addr.is_global or addr.is_multicast: raise ValueError('schema check 31')
             transport={'grpc':'grpcSettings','tcp':'tcpSettings','hysteria':'hysteriaSettings'}[net]
             security=sec+'Settings'
-            if set(stream)-{'network','security',transport,security,'finalmask'}: raise ValueError()
+            if set(stream)-{'network','security',transport,security,'finalmask'}: raise ValueError('schema check 34')
             allowed={'grpcSettings':{'serviceName','authority','mode'},'tcpSettings':set(),'hysteriaSettings':{'version','auth'},'realitySettings':{'serverName','publicKey','shortId','fingerprint'},'tlsSettings':{'serverName','fingerprint','alpn','verifyPeerCertByName'}}
             for k in (transport,security):
-                if set(stream.get(k,{}))-allowed[k]: raise ValueError()
-            if not stream[security].get('serverName'): raise ValueError()
-            if sec=='reality' and not all(stream[security].get(k) for k in ('publicKey','fingerprint')): raise ValueError()
-            if 'finalmask' in stream and set(stream['finalmask'])-({'quicParams'} if proto=='hysteria' else {'tcp'}): raise ValueError()
-            if len(json.dumps(proxy))>16000: raise ValueError()
+                if set(stream.get(k,{}))-allowed[k]: raise ValueError('schema check 37')
+            if not stream[security].get('serverName'): raise ValueError('schema check 38')
+            if sec=='reality' and not all(stream[security].get(k) for k in ('publicKey','fingerprint')): raise ValueError('schema check 39')
+            if 'finalmask' in stream and set(stream['finalmask'])-({'quicParams'} if proto=='hysteria' else {'tcp'}): raise ValueError('schema check 40')
+            if len(json.dumps(proxy))>16000: raise ValueError('schema check 41')
             result.append({'name':str(entry.get('remarks','Server '+str(i+1)))[:200],'proxy':proxy})
-        except (ValueError,KeyError,TypeError,AttributeError):
-            raise ValueError('Unsupported JSON outbound at server '+str(i+1)) from None
+        except (ValueError,KeyError,TypeError,AttributeError) as exc:
+            reason=str(exc) if isinstance(exc,ValueError) and str(exc).startswith(('schema check ','unexpected user fields','invalid encryption type')) else 'invalid field value or missing field'
+            raise ValueError('Unsupported JSON outbound at server '+str(i+1)+': '+reason) from None
     return result
 def subscription(u):
     raw=fetch(u).strip()
@@ -133,7 +135,7 @@ def main():
         for i,server in enumerate(servers,1):
             stream=server['proxy']['streamSettings']
             # Conservative: old packaged Xray may silently ignore newer fields.
-            if 'finalmask' in stream or server['proxy']['protocol']=='hysteria':
+            if 'finalmask' in stream or server['proxy']['protocol']=='hysteria' or any(u.get('encryption')!='none' for e in server['proxy']['settings'].get('vnext',[]) for u in e['users']):
                 print('Server',i,': deferred (requires newer Xray compatibility verification)')
                 continue
             cfg=config(db,server)
@@ -156,7 +158,7 @@ SH
 chmod 755 "$P/usr/bin/ultima"
 cat > "$W/control/control" <<'CTL'
 Package: ultima-gateway
-Version: 0.1.3-alpha
+Version: 0.1.4-alpha
 Architecture: all
 Maintainer: Ultima VPN
 Depends: python3, xray-core, curl, flock
@@ -166,10 +168,10 @@ mkdir -p /root/ultima-packages
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$P" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.3-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
+tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.4-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
 case "${1:-}" in
  --build-only) exit 0;;
- '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.3-alpha_all.ipk;;
+ '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.4-alpha_all.ipk;;
  *) exit 1;;
 esac
 echo 'Preparation only: ultima subscription; ultima whitelist; ultima validate'
