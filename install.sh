@@ -26,9 +26,19 @@ def fetch(u):
     if v.scheme!='https' or not v.hostname or v.username or v.password: raise ValueError('HTTPS required')
     return subprocess.check_output(['curl','-fsS','--proto','=https','--max-time','120','--max-filesize','20000000','--config','-'],input=('url = '+json.dumps(u)+'\n').encode())
 def subscription(u):
-    b=b''.join(fetch(u).split())
+    raw=fetch(u).strip()
+    if raw.startswith(b'\xef\xbb\xbf'): raw=raw[3:].strip()
+    if raw.startswith(b'vless://'):
+        decoded=raw.decode('utf-8')
+    else:
+        b=b''.join(raw.split())
+        try:
+            decoded=base64.b64decode(b+b'='*(-len(b)%4),altchars=b'-_',validate=True).decode('utf-8')
+        except (ValueError, UnicodeError):
+            kind='HTML' if raw.startswith(b'<') else 'JSON' if raw.startswith((b'{',b'[')) else 'unknown'
+            raise ValueError('Unsupported subscription response: '+kind+'; expected VLESS lines or Base64') from None
     result=[]
-    for line in base64.b64decode(b+b'='*(-len(b)%4),altchars=b'-_',validate=True).decode().splitlines():
+    for line in decoded.splitlines():
         if not line.strip(): continue
         v=urlsplit(line.strip()); q=parse_qs(v.query,keep_blank_values=True,strict_parsing=True)
         def g(k,d=''): return q.get(k,[d])[0]
@@ -89,7 +99,7 @@ SH
 chmod 755 "$P/usr/bin/ultima"
 cat > "$W/control/control" <<'CTL'
 Package: ultima-gateway
-Version: 0.1.0-alpha
+Version: 0.1.1-alpha
 Architecture: all
 Maintainer: Ultima VPN
 Depends: python3, xray-core, curl, flock
@@ -99,10 +109,10 @@ mkdir -p /root/ultima-packages
 printf '2.0\n' > "$W/debian-binary"
 tar -C "$P" -czf "$W/data.tar.gz" .
 tar -C "$W/control" -czf "$W/control.tar.gz" .
-tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.0-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
+tar -C "$W" -czf /root/ultima-packages/ultima-gateway_0.1.1-alpha_all.ipk ./debian-binary ./control.tar.gz ./data.tar.gz
 case "${1:-}" in
  --build-only) exit 0;;
- '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.0-alpha_all.ipk;;
+ '') opkg update; opkg install /root/ultima-packages/ultima-gateway_0.1.1-alpha_all.ipk;;
  *) exit 1;;
 esac
 echo 'Preparation only: ultima subscription; ultima whitelist; ultima validate'
