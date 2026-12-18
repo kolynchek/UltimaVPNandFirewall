@@ -8,7 +8,7 @@
 
 ## 1. Что скачать заранее
 
-На первом Beryl проверена связка **GL.iNet 4.11.2-op25 Beta 1, OpenWrt 25.12.6, Xray 26.3.27 и Kolynchek VPN 1.10.0-r2**. Это тестовая ветка GL.iNet. Ссылки ниже позволяют воспроизвести эту конфигурацию. Перед установкой сравните её с [актуальными выпусками](https://dl.gl-inet.com/router/mt3000/). Другие версии могут отличаться по совместимости и исправлениям безопасности.
+На первом Beryl проверена связка **GL.iNet 4.11.2-op25 Beta 1, OpenWrt 25.12.6, Xray 26.3.27 и Kolynchek VPN 1.10.1-r1**. Это тестовая ветка GL.iNet. Ссылки ниже позволяют воспроизвести эту конфигурацию. Перед установкой сравните её с [актуальными выпусками](https://dl.gl-inet.com/router/mt3000/). Другие версии могут отличаться по совместимости и исправлениям безопасности.
 
 | Когда нужен файл | Прямая загрузка |
 |---|---|
@@ -61,7 +61,7 @@ sh setup-mac.sh "$ROUTER"
 - Скрипт Mac проверяет SHA-256 закреплённого установщика. Если рядом лежит install-openwrt25.sh, используется эта копия с той же проверкой. Интернет на Beryl всё равно нужен для зависимостей.
 - Установщик использует apk для Xray, Python, firewall4, TPROXY и LuCI. Затем собирает два неподписанных APK в закрытом временном каталоге. Установка этих двух пакетов выполняется с --no-network --allow-untrusted. Не используйте этот флаг для чужих пакетов.
 - В конце должны появиться адрес панели и статус. При первой установке ожидается «Выключено». Автозапуск службы — S99. Не переносите его на S21.
-- Если Mac отсутствует, загрузите install-openwrt25.sh на роутер в /tmp, проверьте SHA-256 и запустите `sh /tmp/install-openwrt25.sh` от root. Хеш установщика 1.10.0-r2 — `263601444d1e38e83f38a5567e60851230a369f91313d7e4df86a90733d4fa3c`. Не запускайте старые install.sh и luci.sh на OpenWrt 25.
+- Если Mac отсутствует, загрузите install-openwrt25.sh на роутер в /tmp, проверьте SHA-256 и запустите `sh /tmp/install-openwrt25.sh` от root. Хеш установщика 1.10.1-r1 — `263601444d1e38e83f38a5567e60851230a369f91313d7e4df86a90733d4fa3c`. Не запускайте старые install.sh и luci.sh на OpenWrt 25.
 
 ## 5. Подписка и запуск
 
@@ -103,7 +103,7 @@ sh setup-mac.sh "$ROUTER"
 
 ## 6. Проверка маршрутизации и автозапуска
 
-Перехват действует на внешний TCP/UDP IPv4 основной сети br-lan. max.ru, oneme.ru с поддоменами, точные имена и IPv4 из списков идут напрямую. Источники — [домены](https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/HEAD/whitelist.txt), [IP](https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/HEAD/ipwhitelist.txt), [сети](https://raw.githubusercontent.com/escapingworm/russia-whitelist/HEAD/ru-whitelist-cidr.txt). Общий IP может затронуть несколько сайтов. Определение имени зависит от видимости HTTP Host, TLS SNI или QUIC.
+Перехват действует на внешний TCP/UDP IPv4 основной сети br-lan. max.ru, oneme.ru, ozon.ru и ozone.ru с поддоменами, точные имена и IPv4 из списков идут напрямую. Источники — [домены](https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/HEAD/whitelist.txt), [IP](https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/HEAD/ipwhitelist.txt), [сети](https://raw.githubusercontent.com/escapingworm/russia-whitelist/HEAD/ru-whitelist-cidr.txt). Общий IP может затронуть несколько сайтов. Определение имени зависит от видимости HTTP Host, TLS SNI или QUIC.
 
 Внешняя пересылка IPv6 из br-lan блокируется при активных правилах. Локальные сети, гости, трафик самого роутера и штатный DNS не покрыты этим VPN. До установки правил возможен прямой выход. Постоянной защиты от утечек при старте нет.
 
