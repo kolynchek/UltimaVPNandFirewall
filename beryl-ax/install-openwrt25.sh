@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.10.1-r1
+pkgver = 1.11.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.10.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.11.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -548,18 +548,17 @@ def persist(names,summary,next_boot):
 
 API='127.0.0.1:10085'
 
-def prepare(cfg):
+import beryl_sites as sites
+
+def prepare(cfg,personal=None):
     # Explicit listener survives a complete replacement of routing rules.
     cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
     cfg['inbounds']=[{'tag':'health','listen':'127.0.0.1','port':10809,'protocol':'socks','settings':{'auth':'noauth'}},cfg['inbounds'][-1]]
     rules=cfg['routing']['rules']
     if rules[0].get('inboundTag')!=['health']:
         rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'proxy'})
-    # Apply service exceptions on both cached startup and online refresh.
+    sites.merge(rules,sites.load() if personal is None else personal)
     for rule in rules:
-        if rule.get('outboundTag')=='direct' and 'domain:max.ru' in rule.get('domain',[]):
-            for domain in ('domain:ozon.ru','domain:ozone.ru'):
-                if domain not in rule['domain']: rule['domain'].append(domain)
         rule.pop('ruleTag',None)
     revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
     for i,rule in enumerate(rules):
@@ -617,6 +616,9 @@ def main():
     def run():
         return subprocess.Popen(['xray','run','-config',str(D/'active.json')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     summary=''
+    applied=None
+    retry_sites=0
+    (D/'sites-state').unlink(missing_ok=True)
     wanted=setting('server')
     template=None
     try:
@@ -630,7 +632,8 @@ def main():
                         wanted=description.split(' · ')[1]
                     description=re.sub(r'№[0-9]+',lambda _:wanted,description)
                     template=None
-                    save('active.json',prepare(cached))
+                    personal=sites.load()
+                    save('active.json',prepare(cached,personal))
                     child=run()
                     for attempt in range(100):
                         if child.poll() is not None:
@@ -640,6 +643,8 @@ def main():
                             break
                         time.sleep(.1)
                     arm()
+                    applied=personal
+                    save('sites-state',dict(applied=applied))
                     names,summary=oldnames,description
                     status(summary+' · из памяти',names)
                     due=time.monotonic()+60 if interval else float('inf')
@@ -650,6 +655,19 @@ def main():
             if child and child.poll() is not None:
                 status('Xray остановился',names)
                 sys.exit(1)
+            if child and time.monotonic()>=retry_sites:
+                try:
+                    personal=sites.load()
+                    if personal!=applied:
+                        current=read('active.json')
+                        updated=prepare(read('active.json'),personal)
+                        update_live(current,updated['routing'])
+                        del current,updated
+                        applied=personal
+                        save('sites-state',dict(applied=applied))
+                except Exception:
+                    retry_sites=time.monotonic()+15
+                    save('sites-state',dict(error=True))
             if time.monotonic()>=due or refresh.exists():
                 refresh.unlink(missing_ok=True)
                 phase='подписка'
@@ -684,14 +702,15 @@ def main():
                         note=' · '+phase+' — текущий узел сохранён'
                     phase='белый список'
                     status(summary+' · фоновое обновление списков' if child else 'Подключение · '+wanted,names)
+                    personal=sites.load()
                     fast=not child and template is not None
                     if fast:
-                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]))
+                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]),personal)
                         counts=description.split(' · ',2)[-1]
                         db=None
                     else:
                         db=whitelist()
-                        cfg=prepare(config(db,selected))
+                        cfg=prepare(config(db,selected),personal)
                         counts=f"{len(db['domains'])} доменов · {db['addresses']} IP"
 
                     cfg['inbounds'][-1]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
@@ -717,6 +736,8 @@ def main():
                         result='обновлено'
                     phase='маршрутизация'
                     arm()
+                    applied=personal
+                    save('sites-state',dict(applied=applied))
                     summary=f"Работает · {wanted} · {counts}"
                     phase='сохранение на следующий запуск'
                     persist(names,summary,cfg)
@@ -846,6 +867,61 @@ if __name__=='__main__':
     try: result=roundtrip(json.load(sys.stdin))
     except Exception: result={'error':True}
     print(json.dumps(result))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_sites.py" <<'BERYL_FILE'
+"""Personal direct domains, shared across subscriptions."""
+import os,re,tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+path=Path('/etc/beryl/sites')
+builtins=['domain:max.ru','domain:oneme.ru','domain:ozon.ru','domain:ozone.ru']
+
+def normalize(text):
+    if not isinstance(text,str) or len(text)>12000: raise ValueError('size')
+    result={}
+    for i,line in enumerate(text.splitlines(),1):
+        raw=line.strip()
+        if not raw: continue
+        try:
+            if any(c.isspace() or ord(c)<32 or c=='\\' for c in raw): raise ValueError()
+            u=urlsplit(raw if '://' in raw else 'https://'+raw)
+            if u.scheme not in ('http','https') or not u.hostname or u.username is not None or u.port==0:
+                raise ValueError()
+            host=u.hostname.removeprefix('*.').encode('idna').decode('ascii').lower().removesuffix('.')
+            labels=host.split('.')
+            if len(host)>253 or len(labels)<2 or labels[-1].isdigit(): raise ValueError()
+            if any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in labels):
+                raise ValueError()
+            result[host]=True
+        except (ValueError,UnicodeError): raise ValueError(str(i)) from None
+    if len(result)>200 or len('\n'.join(result))>12000: raise ValueError('size')
+    return list(result)
+
+def load():
+    try: return normalize(path.read_text())
+    except FileNotFoundError: return []
+
+def store(text):
+    names=normalize(text)
+    fd,tmp=tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write('\n'.join(names))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return names
+
+def merge(rules,names):
+    for r in rules:
+        if r.get('outboundTag')=='direct' and 'domain:max.ru' in r.get('domain',[]):
+            r['domain']=list(dict.fromkeys(builtins+['domain:'+n for n in names]))
+            return
+    raise ValueError('Missing service rule')
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_ip.py" <<'BERYL_FILE'
@@ -1011,7 +1087,7 @@ mkdir -p "$W/luci/usr/libexec/rpcd"
 cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
 #!/usr/bin/python3
 import sys,json
-keys=['name','action','country','interval','url']
+keys=['name','action','country','interval','url','sites']
 if sys.argv[1]=='list':
  print(json.dumps({'state':{},'apply':dict.fromkeys(keys,'')}))
  sys.exit()
@@ -1019,7 +1095,7 @@ import subprocess,ssl,http.client,base64
 try:
  sys.path.insert(0,'/usr/libexec')
  sys.dont_write_bytecode=True
- import beryl_probe
+ import beryl_probe,beryl_sites
  ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
  ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
  conn=http.client.HTTPSConnection(ip,9443,timeout=12,context=ctx)
@@ -1029,6 +1105,10 @@ try:
   conn.request('GET','/state',headers=headers)
  else:
   args=json.load(sys.stdin)
+  if args.get('action')=='sites':
+   try: print(json.dumps({'sites':beryl_sites.store(args.get('sites'))}))
+   except ValueError as exc: print(json.dumps({'error':str(exc)}))
+   sys.exit()
   if args.get('action')=='probe':
    beryl_probe.start(args.get('name'))
    print('{}')
@@ -1037,6 +1117,11 @@ try:
  r=conn.getresponse()
  data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
  if sys.argv[2]=='state':
+  data['sites']=beryl_sites.load()
+  try: applied=beryl_probe.b.read('sites-state')
+  except (OSError,ValueError): applied={}
+  data['sites_status']=('off' if not data.get('enabled') else 'error' if applied.get('error')
+                        else 'active' if applied.get('applied')==data['sites'] else 'pending')
   beryl_probe.state(data)
   import beryl_ip
   beryl_ip.state(data)
@@ -1060,6 +1145,7 @@ cat > "$W/luci/www/luci-static/resources/view/beryl.js" <<'BERYL_FILE'
 'require poll';
 'require ui';
 var state=rpc.declare({nobatch:true,object:'beryl',method:'state'});
+var writeSites=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['action','sites']});
 var apply=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['name','action','country','interval','url']});
 return view.extend({
  handleSave:null,handleSaveApply:null,handleReset:null,
@@ -1090,7 +1176,7 @@ return view.extend({
     (s.profiles||[]).forEach(function(n){profiles.add(new Option(n,n))});
     profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
    }
-   last=s;
+   last=s;showSites(s);
    automatic.checked=!!s.auto;
    health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
     [s.health,s.event].filter(Boolean).join(' · ');
@@ -1205,12 +1291,52 @@ return view.extend({
   const more=E('details',{style:'margin:0'},[
    E('summary',{style:'cursor:pointer;padding:5px 8px;font-size:13px'},'Ещё'),
    E('div',{style:group+';margin:6px 0'},[restart,save,remove])]);
+  const editSites=E('textarea',{rows:4,spellcheck:'false',autocapitalize:'none',autocomplete:'off',
+   'aria-label':'Мои сайты без VPN',placeholder:'example.org\nмагазин.рф',style:'width:100%;max-width:42em;resize:vertical;line-height:1.55'});
+  const siteNote=E('span',{'aria-live':'polite'});
+  let siteDirty=false,siteBusy=false,siteError='';
+  const saveSites=E('button',{type:'button',class:'btn cbi-button cbi-button-apply',click:async function(){
+   if(siteBusy||!siteDirty)return;
+   if(!editSites.value.trim()&&(last.sites||[]).length&&!confirm('Очистить личный список? Встроенные правила останутся.'))return;
+   siteBusy=true;siteError='';showSites(last);
+   try{
+    const result=await writeSites('sites',editSites.value);
+    if(result.error){
+     siteError=/^[0-9]+$/.test(result.error)?'Проверьте домен в строке '+result.error:
+      result.error==='size'?'Максимум 200 сайтов и 12 000 символов.':'Сохранить не удалось.';
+    }else{
+     last.sites=result.sites;
+     last.sites_status=last.enabled?'pending':'off';
+     siteDirty=false;
+     update(await state(),false);
+    }
+   }catch(e){siteError='Проверьте соединение с роутером.'}
+   finally{siteBusy=false;showSites(last)}
+  }},'Сохранить сайты');
+  function showSites(s){
+   if(!s)return;
+   const names=s.sites||[];
+   if(!siteDirty&&!siteBusy&&editSites.value!==names.join('\n'))editSites.value=names.join('\n');
+   editSites.disabled=siteBusy;
+   saveSites.disabled=siteBusy||!siteDirty;
+   siteNote.textContent=siteBusy?'Сохранение…':siteError||(siteDirty?'Есть несохранённые изменения':
+    ({pending:'Сохранено, ожидается применение…',error:'Ошибка применения. Повтор через 15 секунд.',off:'Сохранено. Применится при запуске VPN.'}[s.sites_status]||'В личном списке · '+names.length));
+  }
+  editSites.oninput=function(){
+   siteDirty=editSites.value!==(last.sites||[]).join('\n');
+   siteError='';showSites(last);
+  };
+  const siteSection=E('div',{class:'cbi-section',style:'margin-top:20px'},[
+   E('h3',{},'Мои сайты без VPN'),
+   E('p',{},'Введите домены или ссылки по одному на строку. Сайт и его поддомены будут открываться напрямую во всех подписках. Чтобы убрать сайт, удалите строку и сохраните список.'),
+   editSites,E('div',{style:group+';margin-top:8px'},[saveSites,siteNote]),
+   E('p',{class:'cbi-value-description'},'Изменения действуют для новых соединений. Встроенные правила, включая Ozon, сохраняются отдельно.')]);
   update(data,true);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
   return E('div',{},[E('h2',{},'Kolynchek VPN'),status,ipBlock,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
    E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Авторезерв',E('div',{},[E('label',{},[automatic,' Автоматически переключать сервер при сбое']),health,E('div',{class:'cbi-value-description'},'После трёх неудачных проверок роутер ищет рабочий сервер в текущей подписке. Обратно автоматически не переключается.')])),row('Обновление, ч (0 — вручную)',interval)]),
    E('div',{style:group},[start,stop,refresh,more]),
-   E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.')])
+   E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.'),siteSection])
  }
 });
 BERYL_FILE
