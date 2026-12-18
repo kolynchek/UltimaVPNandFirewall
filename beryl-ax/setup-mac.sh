@@ -12,11 +12,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 base=$(cd "$(dirname "$0")" && pwd)
 file=install-openwrt25.sh
-sha=3b9112c74e4ebfa524d40fd6b2ddadcaadf4dab98c4bfc5e92068694c2ab0520
+sha=1a3e3045a72712f63228461e092ac9a415a2e1edefd660e7c9726db5ca7f16ca
 if [ -f "$base/$file" ]; then
  cp "$base/$file" "$tmp/$file"
 else
- curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL "https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/3d096e33896ac924ddac919b74fb4963e0d0376f/beryl-ax/$file" -o "$tmp/$file"
+ curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL "https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/10cb24648befe9a39912549e1271323931afe784/beryl-ax/$file" -o "$tmp/$file"
 fi
 (cd "$tmp" && printf '%s  %s\n' "$sha" "$file" | shasum -a 256 -c -) || die 'Не совпадает SHA-256 установщика.'
 mkdir -p "$HOME/.ssh"
