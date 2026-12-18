@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.7.0-r1
+pkgver = 1.8.0-r1
 pkgdesc = Beryl VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.7.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.8.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -121,14 +121,112 @@ F=P/'settings'
 cfg=json.loads(F.read_text()) if F.exists() else dict(profiles={},current='',server='1',interval='24',enabled=False)
 auth='Basic '+base64.b64encode(b'admin:'+(P/'password').read_bytes().strip()).decode()
 worker=None
-def apply():
+monitor=None
+fails=offset=0
+next_test=restart_at=0
+cool={}
+health_status=''
+event=''
+def cancel():
+    global monitor
+    if monitor:
+        if monitor.poll() is None:
+            try: os.killpg(monitor.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+        monitor.wait()
+        monitor.stdout.close()
+        monitor=None
+
+def commit(new):
+    global cfg
+    (P/'new').write_text(json.dumps(new))
+    (P/'new').replace(F)
+    cfg=new
+
+def supervise():
+    global monitor,next_test,fails,offset,health_status,event,deadline,restart_at
+    if not cfg['enabled']: return
+    now=time.monotonic()
+    if not worker or worker.poll()!=None:
+        if now>=restart_at:
+            restart_at=now+60
+            apply()
+            event='Перезапуск после остановки процесса'
+        return
+    if not cfg.get('auto',True): return
+    if monitor is None:
+        if now<next_test: return
+        try: live=json.loads((D/'status').read_text())
+        except Exception: live={}
+        current=live.get('country') or cfg['server']
+        if not (D/'armed').exists() and not live.get('message','').startswith('Ошибка'): return
+        request=dict(fails=fails,current=current,offset=offset,cool=[k for k,v in cool.items() if v>now])
+        monitor=subprocess.Popen(['python3','-B','/usr/libexec/beryl_health.py'],stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+        deadline=now+190
+        monitor.stdin.write(json.dumps(request).encode())
+        monitor.stdin.close()
+        return
+    if monitor.poll() is None:
+        if now<deadline: return
+        cancel()
+        next_test=now+15
+        health_status='Истекло время проверки'
+        return
+    raw=monitor.stdout.read()
+    cancel()
+    next_test=now+30
+    result=json.loads(raw)
+    if result.get('ok'):
+        fails=offset=0
+        health_status='Туннель доступен · '+time.strftime('%H:%M:%S')
+        return
+    fails=min(fails+1,3)
+    if 'switch' in result:
+        target=result['switch']
+        import beryl_health as health
+        entries=health.load()
+        names=[e['name'] for e in entries]
+        old=resolve(names,cfg['server'])
+        if target==old or target not in options(names): return
+        commit(dict(cfg,server=target))
+        cool[old]=now+600
+        event=time.strftime('%H:%M')+' · '+old+' → '+target
+        apply(True)
+        return
+    if fails<3:
+        health_status='Туннель не отвечает · '+str(fails)+' из 3'
+        next_test=now+5
+    else:
+        offset+=2
+        health_status=('Нет других серверов' if result.get('empty') else
+            'Резерв не загружен' if result.get('error') else 'Нет ответа от резервных узлов')+' · повтор через 15 с'
+        next_test=now+15
+
+class Panel(HTTPServer):
+    def service_actions(self):
+        global next_test,health_status
+        try: supervise()
+        except Exception:
+            cancel()
+            next_test=time.monotonic()+30
+            health_status='Ошибка проверки · повтор через 30 с'
+
+def apply(reserve=False):
+    global fails,offset,next_test,health_status,event
+    cancel()
+    fails=offset=0
+    next_test=time.monotonic()+20
+    health_status='Ожидание проверки'
+    if not reserve: event=''
+
     global worker
     if worker and worker.poll() is None:
         worker.terminate()
         worker.wait()
     (D/'status').unlink(missing_ok=True)
     if cfg['enabled']:
-        worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'])
+        worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'],env=dict(os.environ,BERYL_RESERVE='1' if reserve else '0'))
     else:
         subprocess.run(['/usr/libexec/beryl-fw','stop'])
         if not cfg['profiles']:
@@ -168,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             state['country']='' if cfg['server'].isdecimal() else cfg['server']
             state['countries']=[state['country']] if state['country'] else []
         state.pop('server',None)
+        state.update(auto=cfg.get('auto',True),health=health_status,event=event)
         if cfg['enabled'] and (not worker or worker.poll()!=None): state['message']='Процесс остановлен. Проверьте настройки'
         self.respond(json.dumps(state).encode())
     def do_POST(self):
@@ -179,6 +278,14 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<n<8192: raise ValueError()
             x=json.loads(self.rfile.read(n))
             action=x['action']
+            if action in ('auto_on','auto_off'):
+                global next_test,fails,offset,health_status
+                commit(dict(cfg,auto=action=='auto_on'))
+                cancel()
+                fails=offset=0
+                next_test=time.monotonic()+1
+                health_status='Ожидание проверки'
+                return self.respond(b'{}')
             if action=='refresh':
                 if not worker or worker.poll()!=None: raise ValueError()
                 Path('/tmp/beryl.refresh').touch()
@@ -207,9 +314,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(choice,str) or len(choice)>200: raise ValueError()
                 if not choice and not u and name==cfg['current']: choice=cfg['server']
                 new.update(current=name,server=choice,interval=str(int(x['interval'])),enabled=action=='start')
-            (P/'new').write_text(json.dumps(new))
-            (P/'new').replace(F)
-            cfg=new
+            previous=cfg['profiles'].get(cfg['current'])
+            commit(new)
+            if previous!=cfg['profiles'].get(cfg['current']):
+                (P/'reserve').unlink(missing_ok=True)
         except Exception: return self.send_error(400)
         apply()
         self.respond(b'{}')
@@ -225,7 +333,7 @@ while True:
     addr=subprocess.getoutput('uci -q get network.lan.ipaddr').split('/')[0]
     if addr and addr!='0.0.0.0':
         try:
-            server=HTTPServer((addr,9443),Handler)
+            server=Panel((addr,9443),Handler)
             break
         except OSError: pass
     time.sleep(5)
@@ -443,7 +551,10 @@ API='127.0.0.1:10085'
 def prepare(cfg):
     # Explicit listener survives a complete replacement of routing rules.
     cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
+    cfg['inbounds']=[{'tag':'health','listen':'127.0.0.1','port':10809,'protocol':'socks','settings':{'auth':'noauth'}},cfg['inbounds'][-1]]
     rules=cfg['routing']['rules']
+    if rules[0].get('inboundTag')!=['health']:
+        rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'proxy'})
     for rule in rules:
         rule.pop('ruleTag',None)
     revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
@@ -543,7 +654,19 @@ def main():
                     current=read('active.json') if child else None
                     note=''
                     try:
-                        entries=subscription(setting('url'))
+                        import beryl_health as health
+                        if not child and template is not None and os.environ.get('BERYL_RESERVE')=='1':
+                            entries=health.load()
+                        else:
+                            try:
+                                source=setting('url')
+                                entries=subscription(source)
+                                if source!=setting('url'): raise ValueError()
+                                try: health.store(entries)
+                                except OSError: pass
+                            except Exception:
+                                entries=health.load()
+                                note=' · подписка из памяти'
                         names=[e['name'] for e in entries]
                         phase='сервер недоступен'
                         wanted=resolve(names,wanted)
@@ -567,8 +690,7 @@ def main():
                         cfg=prepare(config(db,selected))
                         counts=f"{len(db['domains'])} доменов · {db['addresses']} IP"
 
-                    cfg['inbounds']=cfg['inbounds'][-1:]
-                    cfg['inbounds'][0]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
+                    cfg['inbounds'][-1]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
                     save('next.json',cfg)
                     phase='проверка Xray'
                     subprocess.run(['xray','run','-test','-config',str(D/'next.json')],check=True,timeout=90,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -597,7 +719,7 @@ def main():
                     status(summary+' · '+result+note,names)
                     template=None
                     del cfg,db,current
-                    due=time.monotonic()+(60 if fast else interval) if interval else float('inf')
+                    due=time.monotonic()+(60 if fast or note==' · подписка из памяти' else interval) if interval else float('inf')
                 except Exception:
                     status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
                     due=time.monotonic()+60 if interval else float('inf')
@@ -630,6 +752,96 @@ def resolve(names,choice):
     if choice.isdecimal() and 0<int(choice)<=len(names):
         return next((k for k,i in choices.items() if i==int(choice)-1),'')
     return choice or next(iter(choices),'')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_health.py" <<'BERYL_FILE'
+"""One bounded health round. No writes to settings or firewall here."""
+import subprocess as sp, socket, time, sys, json, os, hashlib
+from pathlib import Path
+import beryl as b
+
+pool=Path('/etc/beryl/reserve')
+def key():
+    return hashlib.sha256(b.setting('url').encode()).hexdigest()
+
+def store(entries):
+    if not any(e['proxy'] for e in entries): return
+    blob=json.dumps(dict(key=key(),entries=entries),sort_keys=True).encode()
+    if pool.exists() and pool.read_bytes()==blob: return
+    tmp=pool.with_suffix('.tmp')
+    with tmp.open('wb') as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(pool)
+
+def load():
+    data=json.loads(pool.read_bytes())
+    if data['key']!=key(): raise ValueError()
+    return data['entries']
+
+def online(port,reverse=False):
+    urls=['https://www.google.com/generate_204','https://www.cloudflare.com/cdn-cgi/trace']
+    for url in (urls[::-1] if reverse else urls):
+        try:
+            r=sp.run(['curl','-q','-fsS','--noproxy','','--max-time','5','--proxy',
+                      'socks5h://127.0.0.1:'+str(port),'-o','/dev/null','-w','%{http_code}',url],
+                      capture_output=True,timeout=7)
+            if r.returncode==0 and r.stdout in (b'200',b'204'): return True
+        except (OSError,sp.TimeoutExpired): pass
+    return False
+
+def candidate(proxy):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+    cfg=dict(log={'loglevel':'none'},inbounds=[dict(listen='127.0.0.1',port=port,
+             protocol='socks',settings={'auth':'noauth'})],outbounds=[proxy])
+    x=sp.Popen(['xray','run','-config','stdin:'],stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    try:
+        x.stdin.write(json.dumps(cfg).encode())
+        x.stdin.close()
+        time.sleep(.8)
+        return x.poll()==None and online(port) and online(port,True) and x.poll()==None
+    finally:
+        if x.poll()==None:
+            x.terminate()
+            try: x.wait(timeout=3)
+            except sp.TimeoutExpired:
+                x.kill()
+                x.wait()
+
+def roundtrip(request):
+    if online(10809): return {'ok':True}
+    if request['fails']<2: return {'ok':False}
+    try: entries=load()
+    except (OSError,ValueError,KeyError):
+        entries=b.subscription(b.setting('url'))
+        store(entries)
+    choices=b.options([e['name'] for e in entries])
+    current=b.resolve([e['name'] for e in entries],request['current'])
+    try:
+        recent=b.read('probe')
+        results=recent['results'] if recent['key']==key() else {}
+    except Exception: results={}
+    def rank(n):
+        r=results.get(n,{})
+        return (n in request['cool'],not r.get('ok',True),r.get('ms',9999))
+    order=sorted([n for n in choices if n!=current],key=rank)
+    if not order: return {'empty':True}
+    start=request['offset']%len(order)
+    for n in (order[start:]+order[:start])[:2]:
+        try:
+            if candidate(entries[choices[n]]['proxy']):
+                if online(10809): return {'ok':True}
+                return {'switch':n}
+        except Exception: pass
+    return {'unavailable':True}
+
+if __name__=='__main__':
+    try: result=roundtrip(json.load(sys.stdin))
+    except Exception: result={'error':True}
+    print(json.dumps(result))
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_probe.py" <<'BERYL_FILE'
@@ -814,6 +1026,9 @@ return view.extend({
     profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
    }
    last=s;
+   automatic.checked=!!s.auto;
+   health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
+    [s.health,s.event].filter(Boolean).join(' · ');
    const available=profiles.value===s.current && !url.value ? (s.countries||[]) : [];
    const key=JSON.stringify(available);
    if(init||nodes.dataset.key!==key){
@@ -882,11 +1097,23 @@ return view.extend({
     return state().then(function(s){update(s,false)});
    });
   })},'Проверить все серверы');
+  const automatic=E('input',{type:'checkbox'}),health=E('div',{'aria-live':'polite'});
+  automatic.onchange=async function(){
+   automatic.disabled=true;
+   try{
+    const r=await apply('',automatic.checked?'auto_on':'auto_off','','','');
+    if(r.error)throw Error();
+    update(await state(),false);
+   }catch(e){
+    automatic.checked=!!last.auto;
+    ui.addNotification(null,E('p',{},'Не удалось изменить авторезерв.'));
+   }finally{automatic.disabled=false}
+  };
   const restart=button('Перезапустить VPN','restart');
   update(data,true);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
   return E('div',{},[E('h2',{},'Beryl VPN'),status,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
-   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Обновление, ч (0 — вручную)',interval)]),
+   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Авторезерв',E('div',{},[E('label',{},[automatic,' Автоматически переключать сервер при сбое']),health,E('div',{class:'cbi-value-description'},'После трёх неудачных проверок роутер ищет рабочий сервер в текущей подписке. Обратно автоматически не переключается.')])),row('Обновление, ч (0 — вручную)',interval)]),
    E('p',{},'При включённом VPN выбор сервера сразу сохраняется и переключает туннель. Соединения могут прерваться. Для первого запуска и изменения подписки нажмите «Сохранить и запустить». Перезапуск использует сохранённый профиль. Сохранение без запуска отключит VPN.'),
    E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[button('Сохранить и запустить','start'),button('Сохранить без запуска','save'),button('Обновить списки и подписку','refresh'),restart,button('Выключить VPN','stop'),button('Удалить','delete')])])
  }
