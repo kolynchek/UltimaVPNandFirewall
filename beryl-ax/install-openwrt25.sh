@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.2.0-r2
+pkgver = 1.3.0-r1
 pkgdesc = Beryl VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.2.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.3.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -393,8 +393,8 @@ cache=Path('/etc/beryl/last-good.gz')
 def identity():
     return hashlib.sha256(json.dumps([setting('url'),setting('server')]).encode()).hexdigest()
 
-def persist(names,summary):
-    blob=json.dumps([identity(),names,summary,read('active.json')],sort_keys=True,separators=(',',':')).encode()
+def persist(names,summary,next_boot):
+    blob=json.dumps([identity(),names,summary,next_boot],sort_keys=True,separators=(',',':')).encode()
     packed=gzip.compress(blob,compresslevel=1,mtime=0)
     if cache.exists() and cache.read_bytes()==packed:
         return
@@ -404,6 +404,51 @@ def persist(names,summary):
         f.flush()
         os.fsync(f.fileno())
     tmp.replace(cache)
+
+API='127.0.0.1:10085'
+
+def prepare(cfg):
+    # Explicit listener survives a complete replacement of routing rules.
+    cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
+    rules=cfg['routing']['rules']
+    for rule in rules:
+        rule.pop('ruleTag',None)
+    revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
+    for i,rule in enumerate(rules):
+        rule['ruleTag']=f'beryl-{revision}-{i}'
+    return cfg
+
+def rpc(method,*args):
+    return subprocess.check_output(['xray','api',method,'-s',API,'-t','45',*args],
+                                   stderr=subprocess.DEVNULL,timeout=60)
+
+def verify_rules(routing):
+    expected=[(r['ruleTag'],r['outboundTag']) for r in routing['rules']]
+    actual=[(r['ruleTag'],r['tag']) for r in json.loads(rpc('lsrules'))['rules']]
+    if actual!=expected:
+        raise RuntimeError('Unexpected routing version')
+
+def replace_rules(routing):
+    path=D/'routing.json'
+    save(path.name,{'routing':routing})
+    try:
+        rpc('adrules',str(path))
+        verify_rules(routing)
+    finally:
+        path.unlink(missing_ok=True)
+
+def update_live(current,routing):
+    old=current['routing']
+    if old==routing:
+        verify_rules(old)
+        return False
+    try:
+        replace_rules(routing)
+        save('active.json',dict(current,routing=routing))
+    except Exception:
+        replace_rules(old)
+        raise
+    return True
 
 def arm():
     if not (D/'armed').exists():
@@ -429,7 +474,7 @@ def main():
             try:
                 key,oldnames,description,cached=json.loads(gzip.decompress(cache.read_bytes()))
                 if key==identity():
-                    save('active.json',cached)
+                    save('active.json',prepare(cached))
                     child=run()
                     for attempt in range(100):
                         if child.poll() is not None:
@@ -454,45 +499,53 @@ def main():
                 phase='подписка'
                 try:
                     status(summary+' · обновление подписки' if child else 'Загрузка подписки',names)
-                    entries=subscription(setting('url'))
-                    names=[e['name'] for e in entries]
-                    phase='номер сервера'
                     index=int(setting('server'))-1
-                    if not 0<=index<len(entries): raise ValueError()
-                    if not entries[index]['proxy']: raise ValueError()
+                    current=read('active.json') if child else None
+                    note=''
+                    try:
+                        entries=subscription(setting('url'))
+                        names=[e['name'] for e in entries]
+                        phase='номер сервера'
+                        if not 0<=index<len(entries) or not entries[index]['proxy']:
+                            raise ValueError()
+                        selected=entries[index]
+                    except Exception:
+                        if not child: raise
+                        selected={'proxy':current['outbounds'][0]}
+                        note=' · подписка недоступна, узел сохранён'
                     phase='белый список'
                     status(summary+' · фоновое обновление списков' if child else 'Загрузка списков',names)
                     db=whitelist()
-                    cfg=config(db,entries[index])
+                    cfg=prepare(config(db,selected))
                     cfg['inbounds']=cfg['inbounds'][1:]
                     cfg['inbounds'][0]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
                     save('next.json',cfg)
                     phase='проверка Xray'
                     subprocess.run(['xray','run','-test','-config',str(D/'next.json')],check=True,timeout=90,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                    phase='запуск Xray'
-                    active=D/'active.json'
-                    if not child or read('active.json')!=cfg:
-                        if child:
-                            child.terminate()
-                            child.wait()
-                            active.replace(D/'previous.json')
-                        (D/'next.json').replace(active)
+                    if child:
+                        # Both scheduled and manual refresh preserve the running outbound.
+                        phase='применение правил Xray'
+                        changed=update_live(current,cfg['routing'])
+                        (D/'next.json').unlink(missing_ok=True)
+                        result='правила обновлены' if changed else 'правила без изменений'
+                        if current['outbounds']!=cfg['outbounds']:
+                            note=' · новые параметры узла при следующем запуске'
+                    else:
+                        phase='запуск Xray'
+                        (D/'next.json').replace(D/'active.json')
                         child=run()
                         time.sleep(2)
                         if child.poll() is not None:
                             child=None
-                            if (D/'previous.json').exists():
-                                (D/'previous.json').replace(active)
-                                child=run()
                             raise RuntimeError()
-                        (D/'previous.json').unlink(missing_ok=True)
+                        result='обновлено'
                     phase='маршрутизация'
                     arm()
                     summary=f"Работает · №{index+1} · {len(db['domains'])} доменов · {db['addresses']} IP"
                     phase='сохранение на следующий запуск'
-                    persist(names,summary)
-                    status(summary+' · обновлено',names)
-                    del cfg,db
+                    persist(names,summary,cfg)
+                    status(summary+' · '+result+note,names)
+                    del cfg,db,current
                     due=time.monotonic()+interval if interval else float('inf')
                 except Exception:
                     status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
