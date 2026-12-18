@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.4.0-r1
+pkgver = 1.5.0-r1
 pkgdesc = Beryl VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.4.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.5.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -247,7 +247,7 @@ cat > "$W/root/usr/libexec/beryl.html" <<'BERYL_FILE'
 <label>Название<input id="profile" maxlength="60" placeholder="Основная"></label>
 <label>Ссылка на подписку<input type="password" autocomplete="new-password" id="url" placeholder="https://…"></label>
 <p>Для сохранённой подписки оставьте ссылку пустой. Сохранение без запуска отключает VPN.</p>
-<label>Страна<select id="nodes"></select></label>
+<label>Сервер<select id="nodes"></select></label>
 <div><label>Обновление, ч<input type="number" min="0" max="720" id="interval"></label></div>
 <p>0 отключает обновление по расписанию. Первый запуск загрузит списки и подключит всю сеть br-lan.</p>
 <footer><button data-a="start">Сохранить и запустить</button><button data-a="save">Сохранить</button><button id="del" data-a="delete">Удалить</button></footer></section>
@@ -285,7 +285,7 @@ for(const b of document.querySelectorAll('button')) b.onclick=async()=>{
  b.disabled=true
  try{
  const r=await fetch('/',{method:'POST',headers:{'X-Beryl':'1'},body:JSON.stringify({action,name:$('profile').value,url:$('url').value,country:$('nodes').value,interval:$('interval').value})})
- if(!r.ok) return alert('Проверьте название, HTTPS-ссылку, страну и интервал. Для обновления запустите VPN.')
+ if(!r.ok) return alert('Проверьте название, HTTPS-ссылку, сервер и интервал. Для обновления запустите VPN.')
  await load(action!=='refresh')
  }finally{b.disabled=false}
 }
@@ -545,7 +545,7 @@ def main():
                     try:
                         entries=subscription(setting('url'))
                         names=[e['name'] for e in entries]
-                        phase='страна недоступна'
+                        phase='сервер недоступен'
                         wanted=resolve(names,wanted)
                         index=options(names).get(wanted,-1)
                         if not 0<=index<len(entries) or not entries[index]['proxy']:
@@ -611,31 +611,24 @@ if __name__=='__main__':
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_countries.py" <<'BERYL_FILE'
-import re
-
-def country(name):
-    if name.startswith('Недоступен —'): return ''
-    name=' '.join(name.split())
-    flag=re.search('[🇦-🇿]{2}',name)
-    if flag:
-        code=flag.group()
-        known={'🇱🇻':'Латвия','🇸🇪':'Швеция','🇪🇪':'Эстония','🇳🇱':'Нидерланды',
-               '🇪🇺':'Европа','🇩🇪':'Германия','🇺🇸':'США'}
-        if code in known: return code+' '+known[code]
-    name=re.split(r'\s*(?:#\s*\d+|·|\|)',name,1)[0].strip()
-    return 'Автовыбор' if not name or re.fullmatch(r'Server \d+',name) else name
-
 def options(names):
     result={}
     for i,name in enumerate(names):
-        label=country(name)
-        if label: result.setdefault(label,i)
+        if name.startswith('Недоступен —'): continue
+        base=' '.join(name.split()).replace(' · ',' — ')[:180] or 'Сервер'
+        if base.isdecimal(): base='Сервер '+base
+        label=base
+        n=1
+        while label in result:
+            n+=1
+            label=f'{base} ({n})'
+        result[label]=i
     return result
 
 def resolve(names,choice):
     choices=options(names)
     if choice.isdecimal() and 0<int(choice)<=len(names):
-        return country(names[int(choice)-1])
+        return next((k for k,i in choices.items() if i==int(choice)-1),'')
     return choice or next(iter(choices),'')
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec/rpcd"
@@ -723,8 +716,8 @@ return view.extend({
   update(data,true);
   poll.add(function(){return state().then(function(s){update(s,false)})},10);
   return E('div',{},[E('h2',{},'Beryl VPN'),status,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
-   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Страна',nodes),row('Обновление, ч (0 — вручную)',interval)]),
-   E('p',{},'Выберите страну и нажмите «Сохранить и запустить». Перезапуск использует сохранённый профиль. Сохранение без запуска отключит VPN.'),
+   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',nodes),row('Обновление, ч (0 — вручную)',interval)]),
+   E('p',{},'Выберите сервер и нажмите «Сохранить и запустить». Перезапуск использует сохранённый профиль. Сохранение без запуска отключит VPN.'),
    E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[button('Сохранить и запустить','start'),button('Сохранить без запуска','save'),button('Обновить списки и подписку','refresh'),restart,button('Выключить VPN','stop'),button('Удалить','delete')])])
  }
 });
