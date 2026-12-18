@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.10.0-r2
+pkgver = 1.10.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.10.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.10.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -555,7 +555,11 @@ def prepare(cfg):
     rules=cfg['routing']['rules']
     if rules[0].get('inboundTag')!=['health']:
         rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'proxy'})
+    # Apply service exceptions on both cached startup and online refresh.
     for rule in rules:
+        if rule.get('outboundTag')=='direct' and 'domain:max.ru' in rule.get('domain',[]):
+            for domain in ('domain:ozon.ru','domain:ozone.ru'):
+                if domain not in rule['domain']: rule['domain'].append(domain)
         rule.pop('ruleTag',None)
     revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
     for i,rule in enumerate(rules):
