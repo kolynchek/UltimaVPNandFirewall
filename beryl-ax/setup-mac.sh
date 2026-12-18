@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=3ccb76f4518a78ddd0800ca956f0de4f92de85b17ed0ddb764558eee29ff27bf
+sha=dac095b3979f47719ed9a6b677499b8d52e74642d42e4271d9860af4467cbe83
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.12.1-r1
+pkgver = 1.13.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.12.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.13.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1000,7 +1000,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.12.1-r1'
+VERSION='1.13.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1133,6 +1133,118 @@ cat > "$W/root/usr/libexec/kolynchek-release.pub" <<'BERYL_FILE'
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAR7JIO3iHPsO/SGTdhTDbIJWL5wUf9e7/HV0UPOuwurg=
 -----END PUBLIC KEY-----
+BERYL_FILE
+mkdir -p "$W/luci/usr/libexec"
+cat > "$W/luci/usr/libexec/beryl_diag.py" <<'BERYL_FILE'
+"""Read-only network checks for LuCI. No user-provided destinations."""
+import fcntl
+import json
+import re
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+import beryl as b
+
+def lock():
+    f=(b.D/'diag.lock').open('a')
+    try:
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+
+def start():
+    guard=lock()
+    if not guard: return
+    with guard:
+        b.save('diag',{'running':True,'rows':{}})
+        sp.Popen([sys.executable,'-B',__file__],pass_fds=(guard.fileno(),),
+                 start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+def state():
+    try: data=b.read('diag')
+    except (OSError,ValueError): return {}
+    if data.get('running'):
+        guard=lock()
+        if guard:
+            guard.close()
+            data.update(running=False,error='Проверка прервана. Запустите ещё раз.')
+    return data
+
+def command(*args):
+    return sp.run(args,capture_output=True,timeout=9,check=True,text=True).stdout
+
+def https(url,tunnel=False):
+    route=['--noproxy','','--proxy','socks5h://127.0.0.1:10809'] if tunnel else ['--noproxy','*']
+    raw=command('curl','-q','-4sS','--max-time','7',*route,'-o','/dev/null',
+                '-w','%{http_code} %{time_starttransfer}',url)
+    code,elapsed=raw.split()
+    return int(code),f'HTTP {code} · {round(float(elapsed)*1000)} мс'
+
+def internet(tunnel):
+    for url in ('https://www.google.com/generate_204','https://www.cloudflare.com/cdn-cgi/trace'):
+        try:
+            code,msg=https(url,tunnel)
+            if code in (200,204): return True,msg
+        except sp.SubprocessError: pass
+    return False,'Обе проверки HTTPS не прошли'
+
+def dns():
+    out=sp.run(['nslookup','-type=A','www.youtube.com','127.0.0.1'],stdout=sp.PIPE,stderr=sp.STDOUT,text=True,timeout=9).stdout
+    if 'NXDOMAIN' in out: return False,'www.youtube.com · NXDOMAIN (имя не найдено)'
+    ips=re.findall(r'Address(?: \d+)?:\s*([0-9.]+)',out.partition('Name:')[2])
+    return (True,ips[0]) if ips else (False,'Нет IPv4 для www.youtube.com')
+
+def xray():
+    if not command('pidof','xray').strip(): return False,'Процесс не найден'
+    rules=json.loads(command('xray','api','lsrules','-s',b.API,'-t','5'))['rules']
+    return bool(rules),'API отвечает' if rules else 'Нет правил'
+
+def routing():
+    rules=b.read('active.json')['routing']
+    live=json.loads(command('xray','api','lsrules','-s',b.API,'-t','5'))['rules']
+    if [(r['ruleTag'],r['outboundTag']) for r in rules['rules']]!=[(r['ruleTag'],r['tag']) for r in live]:
+        return False,'Правила Xray расходятся с конфигурацией'
+    table=command('nft','list','table','inet','beryl_vpn')
+    if 'tproxy' not in table or '12345' not in table: return False,'Нет перехвата TPROXY'
+    if 'lookup 12345' not in command('ip','-4','rule','show') or 'dev lo' not in command('ip','-4','route','show','table','12345'):
+        return False,'Проверьте таблицу 12345'
+    return True,'Xray, TPROXY и таблица 12345'
+
+def youtube():
+    code,msg=https('https://www.youtube.com/',True)
+    return code==200,msg
+
+def ozon():
+    domains=[d for r in b.read('active.json')['routing']['rules'] if r['outboundTag']=='direct' for d in r.get('domain',[])]
+    if not {'domain:ozon.ru','domain:ozone.ru'}.issubset(domains): return False,'Проверьте прямые правила Ozon'
+    code,msg=https('https://www.ozon.ru/')
+    return 200<=code<400,msg
+
+def main():
+    enabled=(Path('/etc/beryl/settings').exists() and b.setting('enabled'))
+    data=dict(running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
+    try:
+        for name,check in [('wan',lambda:internet(False)),('dns',dns),('xray',xray),
+                           ('routes',routing),('vpn',lambda:internet(True)),('youtube',youtube),('ozon',ozon)]:
+            if not enabled and name not in ('wan','dns'):
+                result=None,'VPN выключен'
+            else:
+                try: result=check()
+                except sp.TimeoutExpired: result=False,'Время ожидания истекло'
+                except sp.CalledProcessError as e:
+                    result=False,{6:'Ошибка DNS',28:'Тайм-аут',60:'Ошибка сертификата'}.get(e.returncode,'Нет ответа · код '+str(e.returncode))
+                except Exception: result=False,'Проверка недоступна'
+            data['rows'][name]=result
+            b.save('diag',data)
+        if enabled!=(Path('/etc/beryl/settings').exists() and b.setting('enabled')) or (enabled and data['server']!=b.setting('server')):
+            data['error']='Сервер изменился. Повторите проверку.'
+    finally:
+        data.update(running=False,time=time.strftime('%d.%m %H:%M:%S'))
+        b.save('diag',data)
+
+if __name__=='__main__': main()
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_ip.py" <<'BERYL_FILE'
@@ -1306,7 +1418,7 @@ import subprocess,ssl,http.client,base64
 try:
  sys.path.insert(0,'/usr/libexec')
  sys.dont_write_bytecode=True
- import beryl_probe,beryl_sites,beryl_update
+ import beryl_diag,beryl_probe,beryl_sites,beryl_update
  ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
  ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
  conn=http.client.HTTPSConnection(ip,9443,timeout=12,context=ctx)
@@ -1316,6 +1428,10 @@ try:
   conn.request('GET','/state',headers=headers)
  else:
   args=json.load(sys.stdin)
+  if args.get('action')=='diagnose':
+   beryl_diag.start()
+   print('{}')
+   sys.exit()
   if args.get('action') in ('upgrade_check','upgrade_install','upgrade_rollback'):
    beryl_update.start(args['action'].split('_')[1])
    print('{}')
@@ -1332,6 +1448,7 @@ try:
  r=conn.getresponse()
  data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
  if sys.argv[2]=='state':
+  data['diag']=beryl_diag.state()
   data['update']=beryl_update.status()
   data['sites']=beryl_sites.load()
   try: applied=beryl_probe.b.read('sites-state')
@@ -1392,7 +1509,8 @@ return view.extend({
     (s.profiles||[]).forEach(function(n){profiles.add(new Option(n,n))});
     profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
    }
-   last=s;showSites(s);showUpdate(s.update);
+   last=s;showSites(s);showDiag(s.diag||{});
+   summary.textContent=[s.current||'Нет подписки',s.country,s.auto?'Авторезерв включён':'Авторезерв выключен',s.enabled?s.health:''].filter(Boolean).join(' · ');showUpdate(s.update);
    automatic.checked=!!s.auto;
    health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
     [s.health,s.event].filter(Boolean).join(' · ');
@@ -1572,12 +1690,62 @@ return view.extend({
   }
   const updates=E('div',{class:'cbi-section'},[E('h3',{},'Обновление Kolynchek VPN'),versions,
    E('div',{style:group},[check,upgrade,rollback]),updateInfo]);
+  const checks=[
+   ['wan','Интернет без VPN'],['dns','DNS роутера · YouTube'],['xray','Служба Xray'],
+   ['routes','Маршрутизация'],['vpn','HTTPS через VPN'],['youtube','YouTube через VPN'],['ozon','Ozon напрямую']
+  ];
+  const results={},progress=E('p',{'aria-live':'polite'});
+  const runTest=E('button',{type:'button',class:'btn cbi-button cbi-button-apply',click:async function(){
+   runTest.disabled=true;
+   progress.textContent='Запуск…';
+   try{
+    const reply=await apply('','diagnose','','','');
+    if(reply.error)throw Error();
+    update(await state(),false);
+   }catch(e){progress.textContent='Нет ответа от службы.';runTest.disabled=false}
+  }},'Проверить подключение');
+  const diag=E('div',{class:'cbi-section'},[E('h3',{},'Диагностика подключения'),
+   runTest,progress,...checks.map(([key,label])=>{
+    results[key]=E('span');
+    return E('div',{style:'display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:11px 0;border-bottom:1px solid #8884'},[E('strong',{},label),results[key]]);
+   }),E('p',{class:'cbi-value-description'},'Проверка с роутера. YouTube и Ozon проверяются по ответу главной страницы. Для Ozon также проверяются прямые правила.')]);
+  function showDiag(d){
+   const rows=d.rows||{};
+   runTest.disabled=!!d.running;
+   progress.textContent=d.error||(d.running?'Проверено '+Object.keys(rows).length+' из '+checks.length:
+    d.time?'Последняя проверка · '+d.time+' · '+d.server:'');
+   checks.forEach(([key])=>{
+    const item=rows[key];
+    results[key].textContent=item?(item[0]===null?'— ':item[0]?'✅ ':'❌ ')+item[1]:d.running?'Ожидание…':'—';
+   });
+  }
+  const summary=E('p');
+  const shortcut=(text,index)=>E('button',{type:'button',class:'btn cbi-button',click:()=>selectTab(index)},text);
+  const pages=[
+   ['Обзор',[ipBlock,summary,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
+   ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),
+    E('p',{},'При включённом VPN выбор сервера сразу переключает туннель. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
+    row('Авторезерв',E('div',{},[E('label',{},[automatic,' Переключать сервер после трёх неудачных проверок']),health]))]],
+   ['Подписки',[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
+   ['Маршрутизация',[E('p',{},'Белый список идёт напрямую. Остальной внешний трафик IPv4 сети br-lan проходит через VPN. Пересылка IPv6 заблокирована.'),siteSection]],
+   ['Диагностика',[diag]],
+   ['Настройки',[updates]]
+  ];
+  const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
+  const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
+  function selectTab(index){
+   panels.forEach((panel,i)=>{
+    panel.style.display=i===index?'block':'none';
+    links[i].setAttribute('aria-pressed',String(i===index));
+    links[i].style.cssText='padding:7px 10px;border:0;border-bottom:3px solid '+(i===index?'#149b83;font-weight:bold;background:#149b831a':'transparent;background:transparent');
+   });
+  }
   update(data,true);
+  selectTab(data.current?0:2);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
-  return E('div',{},[E('h2',{},'Kolynchek VPN'),status,ipBlock,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
-   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Авторезерв',E('div',{},[E('label',{},[automatic,' Автоматически переключать сервер при сбое']),health,E('div',{class:'cbi-value-description'},'После трёх неудачных проверок роутер ищет рабочий сервер в текущей подписке. Обратно автоматически не переключается.')])),row('Обновление, ч (0 — вручную)',interval)]),
-   E('div',{style:group},[start,stop,refresh,more]),
-   E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.'),siteSection,updates])
+  return E('div',{},[E('h2',{},'Kolynchek VPN'),status,
+   E('nav',{'aria-label':'Kolynchek VPN',style:group+';gap:3px;border-bottom:1px solid #8885'},links),
+   ...panels,E('div',{style:group+';border-top:1px solid #8885;padding-top:12px'},[start,stop,refresh,more])]);
  }
 });
 BERYL_FILE
