@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=c44cafb3401af68422d88f3690bec7f0ef56bd2f054fb0c81a056bf17072d0b5
+sha=cdad86eacfa0e05cb3797f66fb59d6e97b26df13970e01ddc8f6d9ecd9a6a7cf
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.14.2-r1
+pkgver = 1.15.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.14.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.15.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1002,7 +1002,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.14.2-r1'
+VERSION='1.15.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1627,6 +1627,122 @@ def main():
 
 if __name__=='__main__': main()
 BERYL_FILE
+mkdir -p "$W/luci/usr/libexec"
+cat > "$W/luci/usr/libexec/beryl_ts.py" <<'BERYL_FILE'
+"""Local Tailscale controls for authenticated LuCI administrators."""
+import fcntl, json, os, re, subprocess as sp, sys, time
+from pathlib import Path
+
+INIT='/etc/init.d/tailscale'
+CLI=['/usr/sbin/tailscale']
+DIR=Path('/tmp/beryl-vpn')
+ACTIONS=('status','connect','save','disconnect','logout','disable')
+
+def run(*args,timeout=5):
+    return sp.run(args,timeout=timeout,capture_output=True,check=True,text=True).stdout.strip()
+
+def read():
+    d=json.loads(run(*CLI,'status','--json',timeout=3))
+    prefs=json.loads(run(*CLI,'debug','prefs',timeout=3))
+    node=d.get('Self') or {}
+    s=d.get('BackendState','Unknown')
+    u=d.get('AuthURL') or ''
+    login=u if s in ('NeedsLogin','Starting','NoState') and re.fullmatch(r'https://login\.tailscale\.com/a/[A-Za-z0-9_-]{1,256}',u) else ''
+    return dict(state=s,login=login,ip=', '.join(d.get('TailscaleIPs') or []),
+                name=prefs.get('Hostname') or '',dns=bool(prefs.get('CorpDNS')),
+                routes=bool(prefs.get('RouteAll')),shield=bool(prefs.get('ShieldsUp')),
+                online=sum(1 for peer in (d.get('Peer') or {}).values() if peer.get('Online')),
+                device=node.get('HostName',''),version=d.get('Version','').split('-')[0])
+
+def write_msg(msg):
+    tmp=DIR/'ts-message.new'
+    tmp.write_text(msg)
+    tmp.replace(DIR/'ts-message')
+
+def lock():
+    f=(DIR/'ts-lock').open('a')
+    try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+def manage(action,raw):
+    os.umask(0o077)
+    DIR.mkdir(mode=0o700,exist_ok=True)
+    if action not in ACTIONS: return {'error':'invalid'}
+    if not all(Path(x).is_file() for x in (INIT,CLI[0])): return {'state':'Missing'}
+    guard=lock()
+    if action=='status':
+        if guard: guard.close()
+        result={'state':'Disabled','busy':not guard}
+        try: result['message']=(DIR/'ts-message').read_text()
+        except OSError: pass
+        try: result['boot']=run('uci','-q','get','tailscale.settings.enabled')=='1' and sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)==0
+        except sp.SubprocessError: result['boot']=False
+        if Path('/var/run/tailscale/tailscaled.sock').exists():
+            try: result.update(read())
+            except Exception: result['state']='Unavailable'
+        elif result['boot']: result['state']='Unavailable'
+        return result
+    if not guard: return {'error':'busy'}
+    with guard:
+        settings={}
+        if action in ('connect','save'):
+            try:
+                x=json.loads(raw)
+                name=x['name'].strip().lower()
+                if name and not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',name): raise ValueError()
+                settings={'hostname':name}
+                for k,v in [('accept-dns','dns'),('accept-routes','routes'),('shields-up','shield')]:
+                    if type(x[v]) is not bool: raise ValueError()
+                    settings[k]=str(x[v]).lower()
+            except Exception: return {'error':'name'}
+        write_msg('')
+        sp.Popen([sys.executable,'-B',__file__,action,json.dumps(settings)],pass_fds=(guard.fileno(),),
+                 start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+        return {'busy':True}
+
+def enable(flag):
+    if run('uci','changes','tailscale'): raise RuntimeError()
+    run('uci','set','tailscale.settings.enabled='+str(int(flag)))
+    run('uci','commit','tailscale')
+    run(INIT,'enable' if flag else 'disable')
+    if flag and not Path('/var/run/tailscale/tailscaled.sock').exists():
+        run(INIT,'start',timeout=15)
+    if not flag: run(INIT,'stop',timeout=15)
+
+def work(action,settings):
+    if action=='disable':
+        enable(False)
+        return
+    if action in ('logout','disconnect'):
+        run(*CLI,'logout' if action=='logout' else 'down',timeout=15)
+        return
+    flags=['--'+k+'='+v for k,v in settings.items()]
+    if action=='save':
+        run(*CLI,'set',*flags)
+        return
+    enable(True)
+    for _ in range(25):
+        try:
+            state=read()
+            break
+        except Exception: time.sleep(.4)
+    else: raise RuntimeError()
+    if state['state'] in ('Stopped','Running'):
+        run(*CLI,'set',*flags)
+        if state['state']=='Stopped': run(*CLI,'up','--timeout=10s',timeout=14)
+    else:
+        try: run(*CLI,'up','--timeout=12s',*flags,timeout=16)
+        except sp.SubprocessError:
+            current=read()
+            if not current['login'] and current['state'] not in ('Running','NeedsMachineAuth'): raise
+
+if __name__=='__main__':
+    try: work(sys.argv[1],json.loads(sys.argv[2]))
+    except Exception: write_msg('Команда Tailscale не выполнена. Проверьте подключение к интернету и настройки службы GL.iNet.')
+BERYL_FILE
 mkdir -p "$W/luci/usr/libexec/rpcd"
 cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
 #!/usr/bin/python3
@@ -1649,6 +1765,10 @@ try:
   conn.request('GET','/state',headers=headers)
  else:
   args=json.load(sys.stdin)
+  if args.get('action','').startswith('ts_'):
+   import beryl_ts
+   print(json.dumps(beryl_ts.manage(args['action'][3:],args.get('name',''))))
+   sys.exit()
   if args.get('action') in ('diagnose','diagnose_full','diagnose_site'):
    mode={'diagnose':'quick','diagnose_full':'full','diagnose_site':'site'}[args['action']]
    try: host=beryl_diag.hostname(args['name']) if mode=='site' else ''
@@ -1989,6 +2109,75 @@ return view.extend({
   }
   const summary=E('p');
   const shortcut=(text,index)=>E('button',{type:'button',class:'btn cbi-button',click:()=>selectTab(index)},text);
+  let tsActive=false,tsPending=false,tsDirty=false,tsLink='',tsReload=false;
+  const tsTitle=E('strong',{'aria-live':'polite'},'Проверяем Tailscale…'),tsDetail=E('p'),tsLogin=E('div'),tsNote=E('p',{'aria-live':'polite'});
+  const tsEdit=()=>{tsDirty=true};
+  const tsName=E('input',{type:'text',placeholder:'Имя OpenWrt',maxlength:63,input:tsEdit,'aria-label':'Имя устройства Tailscale'});
+  const tsToggle=()=>E('input',{type:'checkbox',change:tsEdit});
+  const tsDns=tsToggle(),tsRoutes=tsToggle(),tsShield=tsToggle();
+  const tsButtons={},tsConfirm={
+   connect:'Включить Tailscale и его автозапуск на роутере? После входа доступ к роутеру будет зависеть от правил вашей сети Tailscale.',
+   save:'Применить параметры Tailscale? Принятые DNS и маршруты могут изменить доступ к сети.',
+   disconnect:'Отключить Tailscale до следующего подключения? Удалённый доступ через него прервётся.',
+   logout:'Выйти из Tailscale на этом роутере? Для входа потребуется новая авторизация.',
+   disable:'Остановить Tailscale и выключить его автозапуск? Данные входа останутся на роутере.'
+  };
+  function tsHide(){tsLink='';tsLogin.replaceChildren()}
+  function tsDraw(s){
+   if(!tsActive)return;
+   const labels={Disabled:'Выключен',Missing:'Пакет Tailscale не установлен',NeedsLogin:'Требуется вход',NeedsMachineAuth:'Подтвердите устройство в консоли Tailscale',Running:'Подключён',Stopped:'Отключён',Starting:'Подключение…',NoState:'Запуск…',Unavailable:'Служба не отвечает'};
+   tsTitle.textContent='Tailscale · '+(labels[s.state]||'Проверка…')+(s.busy?' · выполняется команда':'');
+   tsDetail.textContent=[s.version,s.device,s.ip,s.state==='Running'?'Устройств онлайн: '+s.online:'',s.boot?'Автозапуск включён':'Автозапуск выключен'].filter(Boolean).join(' · ');
+   if(!s.busy&&(!tsDirty||tsReload)&&s.name!==undefined){
+    tsName.value=s.name;tsDns.checked=s.dns;tsRoutes.checked=s.routes;tsShield.checked=s.shield;tsDirty=false;tsReload=false;
+   }
+
+   tsNote.textContent=s.message||'';
+   const visible={connect:!['Running','Missing','NeedsMachineAuth'].includes(s.state),save:s.state==='Running',disconnect:['Running','Starting','NeedsLogin','NeedsMachineAuth'].includes(s.state),logout:['Running','Stopped','NeedsMachineAuth'].includes(s.state),disable:s.boot||!['Disabled','Missing'].includes(s.state)};
+   for(const [k,b] of Object.entries(tsButtons)){b.style.display=visible[k]?'':'none';b.disabled=!!s.busy}
+   for(const el of [tsName,tsDns,tsRoutes,tsShield])el.disabled=!!s.busy||s.state==='Missing';
+   if(!s.login||!/^https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9_-]+$/.test(s.login)){tsHide();return}
+   if(tsLink===s.login)return;
+   tsHide();tsLink=s.login;
+   const link=E('a',{href:s.login,target:'_blank',rel:'noopener noreferrer',class:'btn cbi-button cbi-button-apply'},'Открыть страницу входа');
+   tsLogin.replaceChildren(E('h4',{},'Авторизация Tailscale'),E('p',{},'Отсканируйте код камерой телефона или откройте ссылку. Не передавайте код и ссылку другим людям.'),link);
+   L.require('uqr').then(q=>{
+    if(!tsActive||tsLink!==s.login)return;
+    const svg=q.renderSVG(s.login,{pixelSize:7,border:4,ecc:'M'});
+    tsLogin.insertBefore(E('img',{src:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg),alt:'QR-код входа в Tailscale',style:'display:block;width:260px;max-width:90%;height:auto;background:white;padding:14px;margin:12px 0;image-rendering:pixelated'}),link);
+   }).catch(()=>{if(tsLink===s.login)tsNote.textContent='QR-код недоступен. Используйте кнопку входа.'});
+  }
+  async function tsCall(action){
+   if(!tsActive||tsPending)return;
+   const edit=action==='save'||action==='connect';
+   if(edit&&tsName.value.trim()&&!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(tsName.value.trim())){tsNote.textContent='Имя должно содержать латинские буквы, цифры и дефисы.';return}
+   if(action!=='status'&&!confirm(tsConfirm[action]))return;
+   tsPending=true;
+   try{
+    if(action!=='status'){
+     tsHide();tsNote.textContent='Выполняется команда…';
+     const args=edit?JSON.stringify({name:tsName.value.trim(),dns:tsDns.checked,routes:tsRoutes.checked,shield:tsShield.checked}):'';
+     const r=await apply(args,'ts_'+action,'','','');
+     if(r.error)throw Error();
+     tsReload=true;
+    }
+    const s=await apply('','ts_status','','','');
+    if(!s.state||s.error)throw Error();
+    tsDraw(s);
+   }catch(e){tsHide();tsTitle.textContent='Tailscale · нет ответа';tsNote.textContent='Не удалось получить состояние. Повторите проверку.'}
+   finally{tsPending=false}
+  }
+  function tsBtn(key,text,primary){return tsButtons[key]=btn14(text,()=>tsCall(key),primary)}
+  const tsBox=E('div',{class:'cbi-section'},[
+   tsTitle,tsDetail,tsLogin,tsNote,row('Имя устройства',tsName),
+   row('Параметры',E('div',{style:'display:grid;gap:10px'},[
+    E('label',{},[tsDns,' Использовать DNS Tailscale на роутере']),
+    E('label',{},[tsRoutes,' Принимать маршруты других устройств']),
+    E('label',{},[tsShield,' Блокировать входящие соединения Tailscale'])])),
+   E('p',{},'По умолчанию сохраняется DNS Beryl. Для доступа к роутеру оставьте блокировку входящих соединений выключенной. Домашняя подсеть и выходной узел автоматически не публикуются.'),
+   E('div',{style:group},[tsBtn('connect','Подключить Tailscale',true),tsBtn('save','Применить настройки',true),btn14('Проверить статус',()=>tsCall('status')),tsBtn('disconnect','Отключить'),tsBtn('disable','Выключить службу'),tsBtn('logout','Выйти из аккаунта')])
+  ]);
+  Object.values(tsButtons).forEach(b=>b.disabled=true);
   const pages=[
    ['Обзор',[ipBlock,summary,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),
@@ -1997,11 +2186,16 @@ return view.extend({
    ['Подписки',[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
    ['Маршрутизация',[E('p',{},'Белый список идёт напрямую. Остальной внешний трафик IPv4 сети br-lan проходит через VPN. Пересылка IPv6 заблокирована.'),siteSection]],
    ['Диагностика',[diag]],
+   ['Tailscale',[tsBox]],
    ['Настройки',[updates]]
   ];
   const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
   const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
+  const vpnActions=E('div',{style:group+';border-top:1px solid #8885;padding-top:12px'},[start,stop,refresh,more]);
   function selectTab(index){
+   tsActive=pages[index][0]==='Tailscale';
+   vpnActions.style.display=tsActive?'none':'flex';
+   if(tsActive)tsCall('status');else tsHide();
    panels.forEach((panel,i)=>{
     panel.style.display=i===index?'block':'none';
     links[i].setAttribute('aria-pressed',String(i===index));
@@ -2010,10 +2204,11 @@ return view.extend({
   }
   update(data,true);
   selectTab(data.current?0:2);
+  poll.add(function(){if(tsActive)return tsCall('status')},4);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
   return E('div',{},[E('h2',{},'Kolynchek VPN'),status,
    E('nav',{'aria-label':'Kolynchek VPN',style:group+';gap:3px;border-bottom:1px solid #8885'},links),
-   ...panels,E('div',{style:group+';border-top:1px solid #8885;padding-top:12px'},[start,stop,refresh,more])]);
+   ...panels,vpnActions]);
  }
 });
 BERYL_FILE
@@ -2040,7 +2235,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.14.2-r1'
+logstep 'Начало установки 1.15.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites; do
