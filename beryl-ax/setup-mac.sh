@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=dac095b3979f47719ed9a6b677499b8d52e74642d42e4271d9860af4467cbe83
+sha=ef50a1fa3c7f78440081e32e456e3192d12cc949777173ff1c985fde515226a4
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.13.0-r1
+pkgver = 1.13.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.13.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.13.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1000,7 +1000,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.13.0-r1'
+VERSION='1.13.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1761,11 +1761,32 @@ if [ "$mode" = --build-only ]; then
  trap - EXIT
  exit 0
 fi
+if ! uci -q get 'dhcp.@dnsmasq[0]' >/dev/null || [ ! -x /etc/init.d/dnsmasq ]; then
+ die 'Для DNS YouTube требуется dnsmasq.'
+fi
+[ -z "$(uci changes dhcp)" ] || die 'Сначала примените или отмените несохранённые изменения DHCP в LuCI.'
 apk --no-network --allow-untrusted add --simulate "$W"/*.apk
 restart=0
 if [ -x /etc/init.d/beryl ] && pidof xray >/dev/null; then restart=1; fi
 apk --no-network --allow-untrusted add "$W"/*.apk
 if [ "$restart" = 1 ] || [ -s /var/run/beryl.pid ]; then /etc/init.d/beryl stop || :; fi
+# YouTube DNS
+yt_domains='/youtube.com/youtu.be/youtube-nocookie.com/ytimg.com/googlevideo.com/youtubei.googleapis.com/youtube.googleapis.com/yt3.ggpht.com/'
+yt_key='dhcp.@dnsmasq[0].server'
+yt_servers=$(uci -q get "$yt_key" || :)
+yt_changed=0
+for yt_ip in 9.9.9.9 149.112.112.112; do
+ case " $yt_servers " in
+  *" $yt_domains$yt_ip "*) continue ;;
+ esac
+ uci add_list "$yt_key=$yt_domains$yt_ip"
+ yt_changed=1
+done
+if [ "$yt_changed" = 1 ]; then
+ uci commit dhcp
+ /etc/init.d/dnsmasq restart
+fi
+# End YouTube DNS
 mkdir -p /etc/beryl
 chmod 700 /etc/beryl
 ip=$(uci get network.lan.ipaddr | cut -d/ -f1)
