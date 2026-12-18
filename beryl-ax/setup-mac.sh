@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=ef50a1fa3c7f78440081e32e456e3192d12cc949777173ff1c985fde515226a4
+sha=c83e861f7fbf930be695359b832434e5ee0b4820063ffe4c524209ff9e46ca52
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.13.1-r1
+pkgver = 1.14.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.13.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.14.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -812,6 +812,7 @@ def main():
                     summary=f"Работает · {wanted} · {counts}"
                     phase='сохранение на следующий запуск'
                     persist(names,summary,cfg)
+                    if not fast: save("lists-ok",time.time())
                     status(summary+' · '+result+note,names)
                     template=None
                     del cfg,db,current
@@ -1000,7 +1001,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.13.1-r1'
+VERSION='1.14.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1136,7 +1137,6 @@ MCowBQYDK2VwAyEAR7JIO3iHPsO/SGTdhTDbIJWL5wUf9e7/HV0UPOuwurg=
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_diag.py" <<'BERYL_FILE'
-"""Read-only network checks for LuCI. No user-provided destinations."""
 import fcntl
 import json
 import re
@@ -1154,13 +1154,15 @@ def lock():
     except BlockingIOError:
         f.close()
 
-def start():
+def start(mode="quick",host=""):
     guard=lock()
-    if not guard: return
+    if not guard: return False
     with guard:
         b.save('diag',{'running':True,'rows':{}})
-        sp.Popen([sys.executable,'-B',__file__],pass_fds=(guard.fileno(),),
+        sp.Popen([sys.executable,'-B',__file__,mode,host],pass_fds=(guard.fileno(),),
                  start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+    return True
 
 def state():
     try: data=b.read('diag')
@@ -1170,6 +1172,8 @@ def state():
         if guard:
             guard.close()
             data.update(running=False,error='Проверка прервана. Запустите ещё раз.')
+    try: data["history"]=b.read("diag-history")
+    except Exception: pass
     return data
 
 def command(*args):
@@ -1222,29 +1226,230 @@ def ozon():
     code,msg=https('https://www.ozon.ru/')
     return 200<=code<400,msg
 
-def main():
-    enabled=(Path('/etc/beryl/settings').exists() and b.setting('enabled'))
-    data=dict(running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
+import ipaddress, shutil, concurrent.futures as cf
+from urllib.parse import urlsplit
+import beryl_health as health
+
+def hostname(value):
+    v=value.strip().lower()
+    if not v or len(v)>512 or any(c in v for c in '@?#\\') or any(c.isspace() for c in v): raise ValueError()
+    u=urlsplit(v if '://' in v else 'https://'+v)
+    if u.scheme not in ('http','https') or ':' in u.netloc: raise ValueError()
+    h=u.hostname.rstrip('.').encode('idna').decode()
+    if len(h)>253 or not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}',h): raise ValueError()
+    return h
+
+def ping():
+    out=command('ping','-c','5','-W','2','9.9.9.9')
+    loss=int(re.search(r'(\d+)% packet loss',out)[1])
+    lo,avg,hi=map(float,re.search(r'= ([\d.]+)/([\d.]+)/([\d.]+)',out).groups())
+    return loss==0 and hi-lo<100,f'{avg:.0f} мс · потери {loss}% · разброс {hi-lo:.0f} мс'
+
+def speed(up):
+    n=524288 if up else 2000000
+    args=['--data-binary','@-','https://speed.cloudflare.com/__up'] if up else ['https://speed.cloudflare.com/__down?bytes='+str(n)]
+    key='upload' if up else 'download'
+    raw=sp.run(['curl','-q','-4fsS','--noproxy','*','-m','12','-o','/dev/null','-w','%{size_'+key+'} %{speed_'+key+'}',*args],input=bytes(n) if up else b'',capture_output=True,timeout=14,check=True)
+    total,rate=map(float,raw.stdout.split())
+    return total==n,f'{rate*8/1e6:.2f} Мбит/с · {int(total/1000)} КБ'
+
+proxy=['-x','socks5h://127.0.0.1:10809','--noproxy','']
+def exits():
+    def trace(args):
+        raw=command('curl','-q','-4fsS','-m','7',*args,'https://www.cloudflare.com/cdn-cgi/trace')
+        d=dict(i.split('=',1) for i in raw.splitlines() if '=' in i)
+        return str(ipaddress.IPv4Address(d['ip'])),d['loc']
+    a=trace(['--noproxy','*'])
+    c=trace(proxy)
+    return a[0]!=c[0],' · '.join(a)+' → '+' · '.join(c)
+
+def youtube_stream():
+    # Use only public, unencrypted media URLs advertised by the watch page.
+    page=command('curl','-q','-fsS','-m','8',*proxy,'--max-filesize','5000000','https://www.youtube.com/watch?v=M7lc1UVf-VE')
+    for raw in re.findall(r'"url":"(https://[a-z0-9.-]+\.googlevideo\.com/videoplayback[^"]{1,8192})"',page):
+        url=json.loads('"'+raw+'"')
+        if not re.fullmatch(r'https://[a-z0-9.-]+\.googlevideo\.com/videoplayback\?[!-~]+',url) or 'video' not in url: continue
+        result=command('curl','-q','-sS','-m','8',*proxy,'--max-filesize','131072','-r','0-65535','-o','/dev/null','-w','%{http_code} %{content_type} %{size_download}',url)
+        return result.startswith('206 video/') and result.endswith(' 65536'),result
+    return None,'Нет открытого видеопотока на странице. Проверьте воспроизведение в приложении.'
+
+def resolver():
+    out=command('nslookup','-type=A','whoami.akamai.net','127.0.0.1')
+    ip=str(ipaddress.IPv4Address(re.search(r'Address(?: \d+)?:\s*([0-9.]+)',out.partition('Name:')[2])[1]))
+    if ip==b.read('ip-wan')['ip']: return False,'DNS раскрывает внешний IP роутера'
+    return None,'Видимый резолвер '+ip+' · принадлежность к VPN не подтверждена'
+
+def video():
+    raw=command('curl','-q','-fsS','-m','8',*proxy,'--max-filesize','131072','-r','0-65535','-o','/dev/null','-w','%{http_code} %{content_type} %{size_download}','https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4')
+    return raw.startswith('206 video/') and raw.endswith(' 65536'),raw
+
+def endpoint():
+    o=b.read('active.json')['outbounds'][0]['settings']
+    e=(o.get('vnext') or o.get('servers') or [o])[0]
+    import socket
+    start=time.monotonic()
+    with socket.create_connection((e['address'],int(e['port'])),timeout=5):
+        return True,'TCP · %d мс'%((time.monotonic()-start)*1000)
+
+def reserve():
+    if not json.loads(Path('/etc/beryl/settings').read_text()).get('auto',True): return None,'Авторезерв выключен'
+    entries=health.load()
+    idx=b.resolve([e['name'] for e in entries],b.setting('server'))
+    idx=b.options([e["name"] for e in entries])[idx]
+    choices=[e['proxy'] for i,e in enumerate(entries) if i!=idx and e['proxy']]
+    if any(health.candidate(p) for p in choices[:2]): return True,'Запасной туннель прошёл два HTTPS-запроса'
+    return False,'Не найден доступный резерв среди первых двух кандидатов'
+
+def dnsroute():
+    paths=[command('ip','route','get',ip) for ip in ('9.9.9.9','149.112.112.112')]
+    devs=sorted(set(re.search(r' dev (\S+)',p)[1] for p in paths))
+    return None,'Маршрут Quad9 · '+', '.join(devs)+' · возможна видимость DNS у провайдера'
+
+def ipv6():
+    t=command('nft','list','table','inet','beryl_vpn')
+    iface=re.search(r'iifname != "([^"]+)" return',t)[1]
+    ok=f'iifname "{iface}" meta nfproto ipv6 drop' in t and 'hook forward' in t
+    return ok,iface+(' · пересылка IPv6 запрещена' if ok else ' · нет блокировки IPv6')
+
+def dnsrules():
+    items=command('uci','get','dhcp.@dnsmasq[0].server').split()
+    yt=[v for v in items if '/youtube.com/' in v]
+    ok=len(set(items))==len(items) and len(yt)==2 and {v.split('/')[-1] for v in yt}=={'9.9.9.9','149.112.112.112'}
+    return ok,f'YouTube: {len(yt)} · повторов DNS: {len(items)-len(set(items))}'
+
+def cpu():
+    def read():
+        a=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+        return sum(a),sum(a[3:5])
+    x,y=read()
+    time.sleep(1)
+    a,c=read()
+    usage=100*(1-(c-y)/max(1,a-x))
+    return usage<95,f'{usage:.0f}% за 1 с'
+
+def temp():
+    v=max(int(p.read_text()) for p in Path('/sys/class/thermal').glob('thermal_zone*/temp'))/1000
+    return v<90,f'{v:.1f} °C'
+
+def ram():
+    m=dict(re.findall(r'(\w+):\s+(\d+)',Path('/proc/meminfo').read_text()))
+    a,t=[int(m[k])//1024 for k in ('MemAvailable','MemTotal')]
+    return a>32,f'доступно {a} из {t} МиБ'
+
+def disk():
+    d=shutil.disk_usage('/overlay')
+    return d.free>8*2**20,f'свободно {d.free//2**20} из {d.total//2**20} МиБ'
+
+def clients():
+    macs=set()
+    for part in command('iw','dev').split('Interface ')[1:]:
+        if re.search(r'type AP\s',part):
+            macs.update(re.findall(r'Station ([a-f0-9:]+)',command('iw','dev',part.split()[0],'station','dump')))
+    wired=set()
+    for line in command('ip','neigh','show','dev','br-lan').splitlines():
+        if 'REACHABLE' in line and 'lladdr' in line: wired.add(line.split('lladdr ')[1].split()[0])
+    return True,f'Wi-Fi: {len(macs)} · всего видно в LAN: {len(macs|wired)}'
+
+def age():
+    try: elapsed=time.time()-b.read('lists-ok')
+    except OSError: return None,'Дождитесь фонового обновления'
+    limit=int(b.setting('interval') or 24)
+    return (None if not limit else 0<=elapsed<=limit*3600+600),f'успешная загрузка {int(elapsed/60)} мин назад'
+
+def uptime():
+    m=int(float(Path('/proc/uptime').read_text().split()[0])/60)
+    return True,f'{m//1440} д {m//60%24} ч {m%60} мин'
+
+def custom(h):
+    out=command('nslookup','-type=A',h,'127.0.0.1')
+    ips=[ipaddress.IPv4Address(x) for x in re.findall(r'Address(?: \d+)?:\s*([0-9.]+)',out.partition('Name:')[2])]
+    if not ips or any(not x.is_global or x.is_multicast for x in ips): return False,'Нужен публичный IPv4'
+    ip=ips[0]
+    if str(ip) in command('ip','-4','addr','show') or 'local ' in command('ip','route','get',str(ip)): return False,'Локальный адрес'
+    direct=False
+    for r in b.read('active.json')['routing']['rules']:
+        if r['outboundTag']!='direct': continue
+        if any(s=='full:'+h or s.startswith('domain:') and (h==s[7:] or h.endswith('.'+s[7:])) for s in r.get('domain',[])):
+            direct=True
+            break
+        for cidr in r.get('ip',[]):
+            addr,_,mask=cidr.partition('/')
+            if addr.split('.')[0]==str(ip).split('.')[0] and ip in ipaddress.ip_network(cidr,strict=False):
+                direct=True
+                break
+        if direct: break
+    route=['--noproxy','*'] if direct else ['-x','socks5://127.0.0.1:10809','--noproxy','']
+    msg=('Напрямую' if direct else 'VPN')+' · '+str(ip)
     try:
-        for name,check in [('wan',lambda:internet(False)),('dns',dns),('xray',xray),
-                           ('routes',routing),('vpn',lambda:internet(True)),('youtube',youtube),('ozon',ozon)]:
-            if not enabled and name not in ('wan','dns'):
-                result=None,'VPN выключен'
-            else:
-                try: result=check()
-                except sp.TimeoutExpired: result=False,'Время ожидания истекло'
-                except sp.CalledProcessError as e:
-                    result=False,{6:'Ошибка DNS',28:'Тайм-аут',60:'Ошибка сертификата'}.get(e.returncode,'Нет ответа · код '+str(e.returncode))
-                except Exception: result=False,'Проверка недоступна'
-            data['rows'][name]=result
-            b.save('diag',data)
+        code=command('curl','-q','-4sS','-m','7',*route,'--resolve',f'{h}:443:{ip}','-o','/dev/null','-w','%{http_code}','https://'+h+'/')
+        return verdict(int(code)),msg+' · HTTP '+code
+    except sp.SubprocessError: return False,msg+' · нет ответа HTTPS'
+
+def verdict(code):
+    return True if 200<=code<400 else None if code in (401,403,405,429,451,498) else False
+
+def service(host,tunnel):
+    code,msg=https('https://'+host+('/report_mapping' if host=='redirector.googlevideo.com' else '/'),tunnel)
+    return verdict(code),msg
+
+def safe(fn):
+    try: return fn()
+    except sp.TimeoutExpired: return False,'Истекло время ожидания'
+    except sp.CalledProcessError as e:
+        return False,{6:'Ошибка DNS',28:'Тайм-аут',60:'Ошибка сертификата'}.get(e.returncode,'Нет ответа · код '+str(e.returncode))
+    except Exception: return False,'Проверка недоступна'
+
+def main(mode,host):
+    enabled=Path('/etc/beryl/settings').exists() and b.setting('enabled')
+    data=dict(mode=mode,running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
+    jobs=[]
+    def add(group,name,fn,requires=False):
+        jobs.append((group,name,fn if enabled or not requires else lambda:(None,'VPN выключен')))
+    if mode=='site':
+        add('Маршрут по правилам','Сайт',lambda:custom(host),True)
+    else:
+        add('Интернет','Интернет без VPN',lambda:internet(False))
+        add('Интернет','DNS YouTube',dns)
+        add('VPN','Служба Xray',xray,True)
+        add('VPN','Маршрутизация',routing,True)
+        add('VPN','HTTPS через VPN',lambda:internet(True),True)
+        add('Через VPN','YouTube',youtube,True)
+        add('Напрямую','Ozon',ozon,True)
+        if mode=='full':
+            add('Интернет','Пинг Quad9',ping)
+            for name,fn in [('Сервер VPN',endpoint),('IP и страна',exits),('Выход DNS',dnsroute),('Резолвер DNS',resolver),('Защита IPv6',ipv6),('Авторезерв',reserve)]:
+                add('VPN',name,fn,True)
+            for name,fn in [('Процессор',cpu),('Температура',temp),('Память',ram),('Хранилище',disk),('Время работы',uptime),('Устройства',clients),('Белые списки',age),('Дубликаты DNS',dnsrules)]:
+                add('Роутер',name,fn)
+            add('Через VPN','Видео YouTube',youtube_stream,True)
+            add('Через VPN','Видео MP4 · MDN',video,True)
+            for tunnel,sites in [(True,{'YouTube CDN':'redirector.googlevideo.com','Instagram':'www.instagram.com','Facebook':'www.facebook.com','ChatGPT':'chatgpt.com','Telegram':'telegram.org','WhatsApp':'www.whatsapp.com','Discord':'discord.com','Netflix':'www.netflix.com','Spotify':'open.spotify.com'}),(False,{'Wildberries':'www.wildberries.ru','Яндекс':'ya.ru','VK':'vk.com','Госуслуги':'www.gosuslugi.ru','Сбербанк':'www.sberbank.ru','Т-Банк':'www.tbank.ru','Кинопоиск':'www.kinopoisk.ru','Авито':'www.avito.ru'})]:
+                for label,h in sites.items():
+                    add('Через VPN' if tunnel else 'Напрямую',label,lambda h=h,t=tunnel:service(h,t),tunnel)
+            add('Интернет','Загрузка',lambda:speed(False))
+            add('Интернет','Отдача',lambda:speed(True))
+    data['plan']=[[g,n] for g,n,_ in jobs]
+    b.save('diag',data)
+    def record(n,result):
+        data['rows'][n]=result
+        b.save('diag',data)
+    try:
+        with cf.ThreadPoolExecutor(3) as pool:
+            futures={pool.submit(safe,f):n for g,n,f in jobs if n not in ('Загрузка','Отдача')}
+            for fut in cf.as_completed(futures): record(futures[fut],fut.result())
+        for _,n,f in jobs:
+            if n in ('Загрузка','Отдача'): record(n,safe(f))
         if enabled!=(Path('/etc/beryl/settings').exists() and b.setting('enabled')) or (enabled and data['server']!=b.setting('server')):
             data['error']='Сервер изменился. Повторите проверку.'
     finally:
         data.update(running=False,time=time.strftime('%d.%m %H:%M:%S'))
+        try: history=b.read('diag-history')
+        except Exception: history=[]
+        if mode!='site':
+            b.save('diag-history',[data]+history[:4])
         b.save('diag',data)
 
-if __name__=='__main__': main()
+if __name__=='__main__': main(*sys.argv[1:])
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_ip.py" <<'BERYL_FILE'
@@ -1428,9 +1633,13 @@ try:
   conn.request('GET','/state',headers=headers)
  else:
   args=json.load(sys.stdin)
-  if args.get('action')=='diagnose':
-   beryl_diag.start()
-   print('{}')
+  if args.get('action') in ('diagnose','diagnose_full','diagnose_site'):
+   mode={'diagnose':'quick','diagnose_full':'full','diagnose_site':'site'}[args['action']]
+   try: host=beryl_diag.hostname(args['name']) if mode=='site' else ''
+   except Exception:
+    print('{"error":"domain"}')
+    sys.exit()
+   print('{}' if beryl_diag.start(mode,host) else '{"error":"busy"}')
    sys.exit()
   if args.get('action') in ('upgrade_check','upgrade_install','upgrade_rollback'):
    beryl_update.start(args['action'].split('_')[1])
@@ -1690,34 +1899,77 @@ return view.extend({
   }
   const updates=E('div',{class:'cbi-section'},[E('h3',{},'Обновление Kolynchek VPN'),versions,
    E('div',{style:group},[check,upgrade,rollback]),updateInfo]);
-  const checks=[
-   ['wan','Интернет без VPN'],['dns','DNS роутера · YouTube'],['xray','Служба Xray'],
-   ['routes','Маршрутизация'],['vpn','HTTPS через VPN'],['youtube','YouTube через VPN'],['ozon','Ozon напрямую']
-  ];
-  const results={},progress=E('p',{'aria-live':'polite'});
-  const runTest=E('button',{type:'button',class:'btn cbi-button cbi-button-apply',click:async function(){
-   runTest.disabled=true;
-   progress.textContent='Запуск…';
+  const progress=E('p',{'aria-live':'polite',style:'font-size:1.08em;font-weight:600'});
+  const report=E('div'),archive=E('div'),note14=E('p',{'aria-live':'polite'});
+  const domain14=E('input',{type:'text',placeholder:'example.org','aria-label':'Домен для проверки',autocomplete:'off',maxlength:512});
+  const btn14=(label,fn,primary)=>E('button',{type:'button',class:'btn cbi-button'+(primary?' cbi-button-apply':''),click:fn},label);
+  let snapshot14='',plain14='',history14=[],view14=0,pending14=false;
+  async function launch14(mode){
+   if(pending14)return;
+   pending14=true;
+   note14.textContent='Запуск…';
    try{
-    const reply=await apply('','diagnose','','','');
-    if(reply.error)throw Error();
+    const reply=await apply(mode==='site'?domain14.value.trim():'',mode==='quick'?'diagnose':'diagnose_'+mode,'','','');
+    if(reply.error){note14.textContent=reply.error==='domain'?'Введите публичный домен без параметров и порта.':'Проверка уже идёт или служба недоступна.';return}
+    view14=0;snapshot14='';note14.textContent='';
     update(await state(),false);
-   }catch(e){progress.textContent='Нет ответа от службы.';runTest.disabled=false}
-  }},'Проверить подключение');
+   }catch(e){note14.textContent='Нет ответа от службы.'}
+   finally{pending14=false}
+  }
+  const quick14=btn14('Быстрая проверка',()=>launch14('quick'),true);
+  const full14=btn14('Полная проверка',()=>launch14('full'));
+  const site14=btn14('Проверить сайт',()=>launch14('site'));
+  const copy14=btn14('Копировать отчёт',async()=>{
+   try{await navigator.clipboard.writeText(plain14);note14.textContent='Отчёт скопирован без IP, имён серверов и подписки.'}
+   catch(e){const area=E('textarea',{readonly:'readonly',rows:6,style:'width:100%'});area.value=plain14;note14.replaceChildren(area);area.select();note14.appendChild(E('span',{},'Скопируйте выделенный текст вручную.'))}
+  });
   const diag=E('div',{class:'cbi-section'},[E('h3',{},'Диагностика подключения'),
-   runTest,progress,...checks.map(([key,label])=>{
-    results[key]=E('span');
-    return E('div',{style:'display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:11px 0;border-bottom:1px solid #8884'},[E('strong',{},label),results[key]]);
-   }),E('p',{class:'cbi-value-description'},'Проверка с роутера. YouTube и Ozon проверяются по ответу главной страницы. Для Ozon также проверяются прямые правила.')]);
+   E('div',{style:group},[quick14,full14,copy14]),progress,
+   E('p',{},'Быстрая — 7 проверок. Полная обращается к внешним сервисам и измеряет скорость напрямую через Cloudflare (2 МБ вниз, 512 КиБ вверх). Результат — оценка короткой передачи.'),
+   E('div',{style:group},[domain14,site14]),E('p',{},'Сайт — HTTPS по первому публичному IPv4. Маршрут рассчитан по активным правилам. Путь и параметры не нужны.'),
+   note14,report,archive,E('p',{},'Сервисы проверяются по HTTPS через указанный выход. Это не проверка входа в аккаунт или воспроизведения. DNS и IPv6 проверяются на роутере. Клиентские DNS и VPN могут менять маршрут.')]);
+  function advice14(n,v){
+   if(v.includes('сертификата'))return 'Проверьте время и доверенные корневые сертификаты роутера.';
+   if(v.startsWith('HTTP 4')||v.includes('· HTTP 4'))return 'Сайт ответил с ограничением. Проверьте в браузере.';
+   if(v.includes('выключен')||n==='Выход DNS'||n==='Резолвер DNS'&&v.startsWith('Видимый')||n==='Видео YouTube'&&v.startsWith('Нет открытого')||n==='Белые списки'&&v.includes('Дождитесь'))return '';
+   if(/DNS/.test(n))return 'Проверьте доступность Quad9 и правила dnsmasq.';
+   if(n==='Белые списки')return 'Обновите списки вручную и проверьте расписание.';
+   if(n==='Авторезерв')return 'Проверьте список серверов подписки.';
+   if(n==='Защита IPv6'||n==='Маршрутизация')return 'Проверьте правила брандмауэра и Xray.';
+   if(n==='Температура')return 'Проверьте вентиляцию.';
+   if(['Процессор','Память','Хранилище'].includes(n))return 'Проверьте нагрузку и свободные ресурсы.';
+   if(n==='Пинг Quad9')return 'Проверьте качество связи с основным роутером.';
+   return 'Сравните с другими проверками этого выхода и повторите тест.';
+  }
   function showDiag(d){
-   const rows=d.rows||{};
-   runTest.disabled=!!d.running;
-   progress.textContent=d.error||(d.running?'Проверено '+Object.keys(rows).length+' из '+checks.length:
-    d.time?'Последняя проверка · '+d.time+' · '+d.server:'');
-   checks.forEach(([key])=>{
-    const item=rows[key];
-    results[key].textContent=item?(item[0]===null?'— ':item[0]?'✅ ':'❌ ')+item[1]:d.running?'Ожидание…':'—';
-   });
+   const key=JSON.stringify(d)+'/'+view14;
+   if(snapshot14===key)return;
+   snapshot14=key;
+   [quick14,full14,site14].forEach(el=>el.disabled=!!d.running);
+   history14=d.history||[];
+   const a=history14[view14-1]||d,rows=a.rows||{},plan=a.plan||[],items=Object.values(rows);
+   const count=items.filter(x=>x[0]===true).length,fail=items.filter(x=>x[0]===false).length;
+   const modeName=x=>({quick:'Быстрая',full:'Полная',site:'Сайт'})[x.mode]||'';
+   progress.textContent=a.error||(a.running?'Проверено '+items.length+' из '+(plan.length||'…'):!plan.length?'Выберите проверку':
+    [view14?'История':'',modeName(a),a.time,a.server,'Успешно '+count+'/'+plan.length,'Ошибок '+fail,'Замечаний '+(items.length-count-fail)].filter(Boolean).join(' · '));
+   copy14.disabled=!plan.length||!!a.running;
+   const lines=['Kolynchek VPN · '+modeName(a)+' · '+(a.time||''),'Успешно '+count+'/'+plan.length+' · Ошибок '+fail];
+   const content=[];
+   for(const g of new Set(plan.map(x=>x[0]))){
+    content.push(E('h4',{style:'margin:18px 0 4px;font-weight:600'},g));lines.push(g);
+    for(const [section,n] of plan){
+     if(section!==g)continue;
+     const r=rows[n],v=r?r[1]:'Ожидание…',mark=!r?'':r[0]===null?'⚠ ':r[0]?'✅ ':'❌ ';
+     const hint=r&&r[0]!==true?advice14(n,v):'';
+     lines.push(n+' '+mark+v.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[IP]')+' '+hint);
+     content.push(E('div',{style:'display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid #8884'},[
+      E('strong',{},n),E('span',{},mark+v),...(hint?[E('small',{style:'width:100%'},hint)]:[])]));
+    }
+   }
+   plain14=lines.join('\n');report.replaceChildren(...content);
+   const go=i=>{view14=i;showDiag(d)};
+   archive.replaceChildren(E('h4',{},'История · до 5 проверок в памяти роутера'),E('div',{style:group},[
+    btn14('Текущая',()=>go(0),!view14),...history14.map((x,i)=>btn14(modeName(x)+' · '+x.time,()=>go(i+1),view14===i+1))]));
   }
   const summary=E('p');
   const shortcut=(text,index)=>E('button',{type:'button',class:'btn cbi-button',click:()=>selectTab(index)},text);
