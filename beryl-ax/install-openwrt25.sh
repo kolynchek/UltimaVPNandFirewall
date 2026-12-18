@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.6.0-r3
+pkgver = 1.7.0-r1
 pkgdesc = Beryl VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.6.0-r3.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.7.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -803,7 +803,7 @@ return view.extend({
  load:function(){return state()},
  render:function(data){
   var profiles=E('select'), name=E('input',{placeholder:'Основная'}), url=E('input',{type:'password',autocomplete:'new-password',placeholder:'https://…'}),
-  interval=E('input',{type:'number',min:0,max:720}), nodes=E('select'), status=E('p'), last;
+  interval=E('input',{type:'number',min:0,max:720}), nodes=E('select'), status=E('p'), last, switching=false;
   function row(label,field){return E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},label),E('div',{class:'cbi-value-field'},[field])])}
   function update(s,init){
    status.textContent=s.error?'Панель Beryl недоступна':(s.time||'')+' '+s.message;
@@ -837,8 +837,33 @@ return view.extend({
       (r.ms==null?'нет ответа':r.ms+' мс '+r.kind);
     if(nodes.options[i].text!==label)nodes.options[i].text=label;
    });
+   if(!switching && s.enabled && available.includes(s.country))nodes.value=s.country;
+   nodes.disabled=switching||!available.length;
    restart.disabled=!s.enabled;
   }
+  nodes.onchange=async function(){
+   const target=nodes.value, profile=profiles.value;
+   if(switching||!last.enabled||!target||target===last.country||profile!==last.current||url.value)return;
+   switching=true;
+   nodes.disabled=true;
+   status.textContent='Переключение на '+target+'…';
+   try{
+    const saved=await state();
+    if(saved.error||!saved.enabled||saved.current!==profile||!saved.countries.includes(target))throw Error();
+    if(saved.country!==target){
+     const result=await apply(profile,'start',target,String(saved.interval),'');
+     if(result.error)throw Error();
+    }
+    const current=await state();
+    if(current.error)throw Error();
+    switching=false;
+    update(current,false);
+   }catch(e){
+    switching=false;
+    update(last,false);
+    ui.addNotification(null,E('p',{},'Не удалось подтвердить переключение. Проверьте статус VPN.'));
+   }
+  };
   profiles.onchange=function(){name.value=profiles.value;url.value='';update(last,false)};
   url.oninput=function(){update(last,false)};
   function button(label,action){
@@ -862,7 +887,7 @@ return view.extend({
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
   return E('div',{},[E('h2',{},'Beryl VPN'),status,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
    E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Обновление, ч (0 — вручную)',interval)]),
-   E('p',{},'Выберите сервер и нажмите «Сохранить и запустить». Перезапуск использует сохранённый профиль. Сохранение без запуска отключит VPN.'),
+   E('p',{},'При включённом VPN выбор сервера сразу сохраняется и переключает туннель. Соединения могут прерваться. Для первого запуска и изменения подписки нажмите «Сохранить и запустить». Перезапуск использует сохранённый профиль. Сохранение без запуска отключит VPN.'),
    E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[button('Сохранить и запустить','start'),button('Сохранить без запуска','save'),button('Обновить списки и подписку','refresh'),restart,button('Выключить VPN','stop'),button('Удалить','delete')])])
  }
 });
