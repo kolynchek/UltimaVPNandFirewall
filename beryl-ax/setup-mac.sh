@@ -1,61 +1,1481 @@
 #!/bin/sh
-# Run on a Mac connected to the second GL-MT3000.
+# Kolynchek VPN — standalone Mac launcher. Embedded OpenWrt installer below.
 set -eu
 umask 077
 die() { printf '%s\n' "$*" >&2; exit 1; }
-ip=${1:-192.168.8.1}
-mode=${2:-install}
-case "$mode" in install|--check) ;; *) die "sh setup-mac.sh [LAN_IP] [--check]";; esac
-case "$ip" in *[!0-9.]*|'') die 'Введите IPv4-адрес LAN без https:// и порта.';; esac
-printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-base=$(cd "$(dirname "$0")" && pwd)
-file=install-openwrt25.sh
-sha=0f4e6105be914d177af8a910d49ab5e76a284efa10765f39741c4b97495ecb87
-if [ -f "$base/$file" ]; then
- cp "$base/$file" "$tmp/$file"
-else
- curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL "https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/6101e2aa88268f5c2c6f4d58eae9d67452549cc0/beryl-ax/$file" -o "$tmp/$file"
-fi
-(cd "$tmp" && printf '%s  %s\n' "$sha" "$file" | shasum -a 256 -c -) || die 'Не совпадает SHA-256 установщика.'
-mkdir -p "$HOME/.ssh"
-remote() {
- ssh -o ConnectTimeout=12 -o ServerAliveInterval=20 -o StrictHostKeyChecking=ask \
- -o HostKeyAlias="beryl-second-$ip" -o UserKnownHostsFile=~/.ssh/known_hosts_beryl_second \
- -o ControlMaster=auto -o ControlPersist=30 -o ControlPath="$tmp/ssh" "root@$ip" "$@"
+usage() {
+ echo 'sh setup-mac.sh [IP] [--check] [--force]'
+ echo 'По умолчанию 192.168.8.1. --check только проверяет. --force разрешает другую модель, версию OpenWrt и интерфейс LAN.'
 }
-trap 'ssh -S "$tmp/ssh" -O exit "root@$ip" >/dev/null 2>&1 || :; rm -rf "$tmp"' EXIT
-echo "Проверка второго Beryl по адресу $ip. Убедитесь, что Mac подключён именно к нему."
-remote 'sh -s' <<'CHECK'
+ip=''
+mode=install
+force=''
+for arg in "$@"; do
+ case "$arg" in
+  --force) force=--force ;;
+  --check) mode=--check ;;
+  install) : ;;
+  --help|-h) usage; exit 0 ;;
+  ''|*[!0-9.]*) usage; exit 2 ;;
+  *) [ -z "$ip" ] || die 'Укажите один IPv4-адрес.';ip=$arg ;;
+ esac
+done
+ip=${ip:-192.168.8.1}
+printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
+tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+sha=fb0137c55c6948c1f6c83f6a32b6b4c4ef38b6034e0f69e41ecdeef27422c094
+cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
+#!/bin/sh
+# Kolynchek VPN | OpenWrt with apk
 set -eu
-fail() { echo "$*" >&2; exit 1; }
-board=$(cat /tmp/sysinfo/board_name)
-echo "$board"
-case "$board" in glinet,mt3000-snand|glinet,gl-mt3000) ;; *) fail "Нужен GL-MT3000";; esac
-. /etc/openwrt_release
-echo "$DISTRIB_RELEASE"
-case "$DISTRIB_RELEASE" in 25.12.*) ;; *) fail "Нужна ветка OpenWrt 25.12 с apk. См. README.md";; esac
-command -v apk >/dev/null || fail "apk не найден"
-[ "$(uci -q get network.lan.device)" = br-lan ] || fail "Проверьте мост LAN. Ожидается br-lan."
-lan=$(uci get network.lan.ipaddr)
-case "$lan" in */*) fail "Для этой версии нужен отдельный адрес LAN без /маски";; esac
-df -h /overlay
-ip -4 route show default | grep -q '^default' || fail "Сначала настройте интернет на Beryl"
-if [ ! -e /etc/init.d/beryl ]; then
- if ip -4 rule show | grep -Eq '^700:|lookup 12345([[:space:]]|$)'; then fail "Конфликт правил маршрутизации"; fi
- if netstat -ln | grep -Eq ':(9443|12345)[[:space:]]'; then fail "Занят порт 9443 или 12345"; fi
+umask 077
+die() { echo "$*" >&2; exit 1; }
+mode=install
+force=0
+for arg in "$@"; do
+ case "$arg" in
+  --force) force=1 ;;
+  --check|--build-only) mode=$arg ;;
+  install) : ;;
+  -h|--help) echo 'sh install-openwrt25.sh [--check | --build-only] [--force]'; exit 0 ;;
+  *) die "Неизвестный параметр $arg" ;;
+ esac
+done
+[ "$(id -u)" = 0 ] || die 'Войдите на роутер как root.'
+[ -r /etc/openwrt_release ] || die 'Для установки требуется OpenWrt.'
+board=$(cat /tmp/sysinfo/board_name 2>/dev/null || echo unknown)
+release=$(sed -n "s/^DISTRIB_RELEASE=//p" /etc/openwrt_release | tr -d "\042\047")
+echo "Устройство $board, OpenWrt $release"
+compat() {
+ if [ "$force" = 1 ]; then echo "Внимание: $1. Продолжаю с --force." >&2
+ else die "$1. Для принудительной установки добавьте --force."; fi
+}
+case "$board" in glinet,mt3000-snand|glinet,gl-mt3000|glinet,mt3000) ;; *) compat 'Модель не проверена на совместимость' ;; esac
+case "$release" in 25.12.*) ;; *) compat 'Версия вне проверенной ветки OpenWrt 25.12' ;; esac
+command -v apk >/dev/null || die 'Требуется пакетный менеджер apk. Установка через opkg не поддерживается.'
+lan=br-lan
+if [ "$mode" != --build-only ]; then
+ for cmd in uci ubus jsonfilter ip netstat; do command -v "$cmd" >/dev/null || die "Нет команды $cmd"; done
+ lan=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device') || die 'Не удалось определить интерфейс LAN.'
+ case "$lan" in ''|lo|*[!a-zA-Z0-9._-]*) die 'Нет подходящего интерфейса LAN.' ;; esac
+ [ -d "/sys/class/net/$lan" ] || die 'Интерфейс LAN не найден.'
+ [ "$lan" = br-lan ] || compat "Вместо br-lan используется $lan"
+ ip=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
+ case "$ip" in ''|*[!0-9.]*) die 'Нужен IPv4-адрес network.lan.ipaddr.' ;; esac
+ ip -4 addr show dev "$lan" | grep -Fq "inet $ip/" || die 'Адрес LAN не совпадает с активным.'
+ ip -4 route show default | grep -q '^default' || die 'Сначала подключите роутер к интернету.'
+ if [ ! -x /etc/init.d/beryl ]; then
+  if ip -4 rule show | grep -Eq '^700:|lookup 12345([[:space:]]|$)'; then die 'Занято правило 700 или таблица 12345.'; fi
+  if netstat -ln | grep -Eq ':(9443|10085|10809|12345)[[:space:]]'; then die 'Занят один из портов 9443, 10085, 10809, 12345.'; fi
+ fi
+ echo "LAN $lan ($ip). Проверка пройдена."
+ [ "$mode" != --check ] || exit 0
+ deps='python3 xray-core curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ missing=''
+ for dep in $deps; do
+  apk info -e "$dep" >/dev/null 2>&1 || missing="$missing $dep"
+ done
+ if [ -n "$missing" ]; then
+  echo "Установка зависимостей:$missing"
+  apk update
+  apk add $missing
+ fi
 fi
-echo "Проверка завершена. LAN $lan"
-CHECK
-[ "$mode" = --check ] && exit 0
-remote 'sh -s' < "$tmp/$file"
-remote 'sh -s' <<'VERIFY'
+command -v python3 >/dev/null || die 'Не найден Python 3.'
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/."
+cat > "$W/apk-builder.py" <<'BERYL_FILE'
+"""Build unsigned APK v2 archives on the router from the embedded source trees."""
+import gzip, hashlib, io, pathlib, sys, tarfile
+base=pathlib.Path(sys.argv[1])
+def build(name,tree,deps):
+    root=base/tree
+    files=[p for p in sorted(root.rglob('*')) if p.is_file() and p.suffix != '.pyc']
+    data=io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w',format=tarfile.PAX_FORMAT) as tar:
+        for directory in sorted({p.parent for p in files}):
+            meta=tarfile.TarInfo(str(directory.relative_to(root))+'/')
+            meta.type=tarfile.DIRTYPE
+            meta.mode=0o755
+            tar.addfile(meta)
+        for f in files:
+            meta=tar.gettarinfo(str(f),str(f.relative_to(root)))
+            meta.uid=meta.gid=0
+            meta.uname=meta.gname='root'
+            meta.mode=0o755 if f.name in ['beryl','beryl-fw'] and f.suffix=='' else 0o644
+            meta.pax_headers={'APK-TOOLS.checksum.SHA1':hashlib.sha1(f.read_bytes()).hexdigest()}
+            with f.open('rb') as src: tar.addfile(meta,src)
+    payload=gzip.compress(data.getvalue(),mtime=0)
+    info=f"""pkgname = {name}
+pkgver = 1.11.0-r1
+pkgdesc = Kolynchek VPN for OpenWrt 25
+arch = noarch
+license = custom
+size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
+"""
+    for dep in deps.split(): info+=f'depend = {dep}\n'
+    info+='datahash = '+hashlib.sha256(payload).hexdigest()+'\n'
+    buf=io.BytesIO()
+    with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
+        meta=tarfile.TarInfo('.PKGINFO')
+        meta.size=len(info.encode())
+        tar.addfile(meta,io.BytesIO(info.encode()))
+        end=buf.tell()
+    (base/(name+'-1.11.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
+build('luci-app-beryl','luci','beryl-vpn luci-base')
+BERYL_FILE
+mkdir -p "$W/root/etc/init.d"
+cat > "$W/root/etc/init.d/beryl" <<'BERYL_FILE'
+#!/bin/sh /etc/rc.common
+START=99
+STOP=10
+start() {
+ start-stop-daemon -S -b -m -p /var/run/beryl.pid -x /usr/bin/python3 -- -B /usr/libexec/beryl-panel.py
+}
+stop() {
+ start-stop-daemon -K -p /var/run/beryl.pid
+ sleep 2
+ /usr/libexec/beryl-fw stop
+}
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl-fw" <<'BERYL_FILE'
+#!/bin/sh
 set -eu
+clean() {
+ nft list table inet beryl_vpn >/dev/null 2>&1 || return 0
+ nft delete table inet beryl_vpn 2>/dev/null || :
+ ip -4 rule del pref 700 fwmark 0x4000000/0x4000000 lookup 12345 2>/dev/null || :
+ ip -4 route del local default dev lo table 12345 2>/dev/null || :
+}
+if [ "$1" = stop ]; then clean; exit; fi
+clean
+ip -4 route add local default dev lo table 12345
+ip -4 rule add pref 700 fwmark 0x4000000/0x4000000 lookup 12345
+nft -f - <<'NFT'
+table inet beryl_vpn {
+ chain intercept {
+  type filter hook prerouting priority -140; policy accept;
+  iifname != "br-lan" return
+  fib daddr type local return
+  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+  meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:12345 meta mark set meta mark | 0x04000000 accept
+ }
+ chain guard {
+  type filter hook forward priority -5; policy accept;
+  iifname "br-lan" meta nfproto ipv6 drop
+  iifname "br-lan" ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+ }
+ chain protect {
+  type filter hook input priority -5; policy accept;
+  iifname != "lo" meta mark & 0x04000000 == 0 meta l4proto { tcp, udp } th dport 12345 drop
+ }
+}
+NFT
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl-panel.py" <<'BERYL_FILE'
+import hashlib
+from beryl_countries import options,resolve
+import os,ssl,json,hmac,time,subprocess,signal,base64,threading
+from pathlib import Path
+from http.server import HTTPServer,BaseHTTPRequestHandler
+from urllib.parse import urlsplit
+os.umask(0o077)
+P=Path('/etc/beryl')
+D=Path('/tmp/beryl-vpn')
+D.mkdir(mode=0o700,exist_ok=True)
+F=P/'settings'
+cfg=json.loads(F.read_text()) if F.exists() else dict(profiles={},current='',server='1',interval='24',enabled=False)
+auth='Basic '+base64.b64encode(b'admin:'+(P/'password').read_bytes().strip()).decode()
+worker=None
+monitor=None
+fails=offset=0
+next_test=restart_at=0
+cool={}
+health_status=''
+event=''
+def cancel():
+    global monitor
+    if monitor:
+        if monitor.poll() is None:
+            try: os.killpg(monitor.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+        monitor.wait()
+        monitor.stdout.close()
+        monitor=None
+
+def commit(new):
+    global cfg
+    (P/'new').write_text(json.dumps(new))
+    (P/'new').replace(F)
+    cfg=new
+
+def supervise():
+    global monitor,next_test,fails,offset,health_status,event,deadline,restart_at
+    if not cfg['enabled']: return
+    now=time.monotonic()
+    if not worker or worker.poll()!=None:
+        if now>=restart_at:
+            restart_at=now+60
+            apply()
+            event='Перезапуск после остановки процесса'
+        return
+    if not cfg.get('auto',True): return
+    if monitor is None:
+        if now<next_test: return
+        try: live=json.loads((D/'status').read_text())
+        except Exception: live={}
+        current=live.get('country') or cfg['server']
+        if not (D/'armed').exists() and not live.get('message','').startswith('Ошибка'): return
+        request=dict(fails=fails,current=current,offset=offset,cool=[k for k,v in cool.items() if v>now])
+        monitor=subprocess.Popen(['python3','-B','/usr/libexec/beryl_health.py'],stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+        deadline=now+190
+        monitor.stdin.write(json.dumps(request).encode())
+        monitor.stdin.close()
+        return
+    if monitor.poll() is None:
+        if now<deadline: return
+        cancel()
+        next_test=now+15
+        health_status='Истекло время проверки'
+        return
+    raw=monitor.stdout.read()
+    cancel()
+    next_test=now+30
+    result=json.loads(raw)
+    if result.get('ok'):
+        fails=offset=0
+        health_status='Туннель доступен · '+time.strftime('%H:%M:%S')
+        return
+    fails=min(fails+1,3)
+    if 'switch' in result:
+        target=result['switch']
+        import beryl_health as health
+        entries=health.load()
+        names=[e['name'] for e in entries]
+        old=resolve(names,cfg['server'])
+        if target==old or target not in options(names): return
+        commit(dict(cfg,server=target))
+        cool[old]=now+600
+        event=time.strftime('%H:%M')+' · '+old+' → '+target
+        apply(True)
+        return
+    if fails<3:
+        health_status='Туннель не отвечает · '+str(fails)+' из 3'
+        next_test=now+5
+    else:
+        offset+=2
+        health_status=('Нет других серверов' if result.get('empty') else
+            'Резерв не загружен' if result.get('error') else 'Нет ответа от резервных узлов')+' · повтор через 15 с'
+        next_test=now+15
+
+class Panel(HTTPServer):
+    def service_actions(self):
+        global next_test,health_status
+        try: supervise()
+        except Exception:
+            cancel()
+            next_test=time.monotonic()+30
+            health_status='Ошибка проверки · повтор через 30 с'
+
+def apply(reserve=False):
+    global fails,offset,next_test,health_status,event
+    cancel()
+    fails=offset=0
+    next_test=time.monotonic()+20
+    health_status='Ожидание проверки'
+    if not reserve: event=''
+
+    global worker
+    if worker and worker.poll() is None:
+        worker.terminate()
+        worker.wait()
+    (D/'status').unlink(missing_ok=True)
+    if cfg['enabled']:
+        worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'],env=dict(os.environ,BERYL_RESERVE='1' if reserve else '0'))
+    else:
+        subprocess.run(['/usr/libexec/beryl-fw','stop'])
+        if not cfg['profiles']:
+            (P/'last-good.gz').unlink(missing_ok=True)
+        for f in D.glob('*.json'): f.unlink()
+        (D/'armed').unlink(missing_ok=True)
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def respond(self,data,kind='application/json'):
+        self.send_response(200)
+        self.send_header('Content-Type',kind+'; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Frame-Options','DENY')
+        self.end_headers()
+        self.wfile.write(data)
+    def allowed(self):
+        if hmac.compare_digest(self.headers.get('Authorization','').encode(),auth.encode()): return True
+        self.send_response(401)
+        self.send_header('WWW-Authenticate','Basic realm="Kolynchek VPN"')
+        self.end_headers()
+        return False
+    def do_GET(self):
+        if not self.allowed(): return
+        if self.path=='/':
+            return self.respond(Path('/usr/libexec/beryl.html').read_bytes(),'text/html')
+        state=dict(cfg,profiles=list(cfg['profiles']),names=[],message='Запуск…' if cfg['enabled'] else 'Выключено')
+        if cfg['enabled'] and (D/'status').exists(): state.update(json.loads((D/'status').read_text()))
+        names=state.pop('names',[])
+        if not names and cfg['current'] and (D/'choices').exists():
+            stored=json.loads((D/'choices').read_text())
+            if stored['key']==hashlib.sha256(cfg['profiles'][cfg['current']].encode()).hexdigest():
+                names=stored['names']
+        if names:
+            state['countries']=list(options(names))
+            state['country']=state.get('country') or resolve(names,cfg['server'])
+        else:
+            state['country']='' if cfg['server'].isdecimal() else cfg['server']
+            state['countries']=[state['country']] if state['country'] else []
+        state.pop('server',None)
+        state.update(auto=cfg.get('auto',True),health=health_status,event=event)
+        if cfg['enabled'] and (not worker or worker.poll()!=None): state['message']='Процесс остановлен. Проверьте настройки'
+        self.respond(json.dumps(state).encode())
+    def do_POST(self):
+        global cfg
+        if not self.allowed(): return
+        if self.headers.get('X-Beryl')!='1': return self.send_error(403)
+        try:
+            n=int(self.headers['Content-Length'])
+            if not 0<n<8192: raise ValueError()
+            x=json.loads(self.rfile.read(n))
+            action=x['action']
+            if action in ('auto_on','auto_off'):
+                global next_test,fails,offset,health_status
+                commit(dict(cfg,auto=action=='auto_on'))
+                cancel()
+                fails=offset=0
+                next_test=time.monotonic()+1
+                health_status='Ожидание проверки'
+                return self.respond(b'{}')
+            if action=='refresh':
+                if not worker or worker.poll()!=None: raise ValueError()
+                Path('/tmp/beryl.refresh').touch()
+                return self.respond(b'{}')
+            new=json.loads(json.dumps(cfg))
+            if action=='restart':
+                if not cfg['enabled'] or not cfg['current']: raise ValueError()
+                apply()
+                return self.respond(b'{}')
+            if action not in ('start','save','stop','delete'): raise ValueError()
+            if action=='stop': new['enabled']=False
+            elif action=='delete':
+                del new['profiles'][x['name']]
+                if x['name']==new['current']:
+                    new.update(current='',enabled=False)
+            else:
+                name=x['name'].strip()
+                if not 1<=len(name)<=60: raise ValueError()
+                u=x['url'].strip()
+                if u:
+                    v=urlsplit(u)
+                    if v.scheme!='https' or not v.hostname or v.username or not u.isascii() or min(map(ord,u))<33: raise ValueError()
+                    new['profiles'][name]=u
+                if name not in new['profiles'] or not 0<=int(x['interval'])<=720: raise ValueError()
+                choice=x.get('country','')
+                if not isinstance(choice,str) or len(choice)>200: raise ValueError()
+                if not choice and not u and name==cfg['current']: choice=cfg['server']
+                new.update(current=name,server=choice,interval=str(int(x['interval'])),enabled=action=='start')
+            previous=cfg['profiles'].get(cfg['current'])
+            commit(new)
+            if previous!=cfg['profiles'].get(cfg['current']):
+                (P/'reserve').unlink(missing_ok=True)
+        except Exception: return self.send_error(400)
+        apply()
+        self.respond(b'{}')
+def stop(*args):
+    cfg['enabled']=False
+    apply()
+    raise SystemExit
+signal.signal(signal.SIGTERM,stop)
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(P/'cert',P/'key')
+apply()
+while True:
+    addr=subprocess.getoutput('uci -q get network.lan.ipaddr').split('/')[0]
+    if addr and addr!='0.0.0.0':
+        try:
+            server=Panel((addr,9443),Handler)
+            break
+        except OSError: pass
+    time.sleep(5)
+server.socket=ctx.wrap_socket(server.socket,server_side=True,do_handshake_on_connect=False)
+Handler.timeout=8
+server.serve_forever()
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl.html" <<'BERYL_FILE'
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kolynchek VPN</title>
+<style>
+*{box-sizing:border-box}body{background:#0d1621;color:#e5eef9;font:16px/1.5 system-ui;margin:5vh auto;padding:16px;max-width:650px}small,output{color:#6ce5c1}h1{margin:0;font-size:38px;letter-spacing:-1px}section{background:#192736;padding:22px;border-radius:20px;margin:18px 0}label{display:block;font-size:14px;color:#bdd0df}input,select,button{border:1px solid #415366;background:#101a27;color:white;padding:12px;border-radius:10px;font:inherit;margin:6px 0 14px;width:100%}button{width:auto;background:#294157;cursor:pointer;margin:4px}button:first-child{background:#6ce5c1;color:#102936;font-weight:700}div{display:flex;gap:12px}div label{flex:1;min-width:0}p{color:#adc1d3;font-size:14px}#del{color:#ffb2a8}
+</style>
+<small>GL-MT3000　 /　 OPENWRT</small><h1>Kolynchek VPN</h1>
+<section><output id="status">Загрузка…</output><p>Белый список идёт напрямую. Остальной TCP и UDP из основной сети идёт через Xray. При активной фильтрации пересылка IPv6 заблокирована.</p>
+<button data-a="refresh">Обновить списки и подписку</button><button id="restart" data-a="restart">Перезапустить VPN</button><button data-a="stop">Выключить VPN</button></section>
+<section><label>Подписка<select id="profiles"></select></label>
+<label>Название<input id="profile" maxlength="60" placeholder="Основная"></label>
+<label>Ссылка на подписку<input type="password" autocomplete="new-password" id="url" placeholder="https://…"></label>
+<p>Для сохранённой подписки оставьте ссылку пустой. Сохранение без запуска отключает VPN.</p>
+<label>Сервер<select id="nodes"></select></label>
+<div><label>Обновление, ч<input type="number" min="0" max="720" id="interval"></label></div>
+<p>0 отключает обновление по расписанию. Первый запуск загрузит списки и подключит всю сеть br-lan.</p>
+<footer><button data-a="start">Сохранить и запустить</button><button data-a="save">Сохранить</button><button id="del" data-a="delete">Удалить</button></footer></section>
+<script>
+const $=id=>document.getElementById(id)
+let last;async function load(init){
+ const s=await (await fetch('/state')).json()
+ $('status').textContent=[s.time,s.message].join(' ')
+ if(init){
+ $('profiles').replaceChildren(new Option('＋ Новая подписка',''),...s.profiles.map(n=>new Option(n,n)))
+ $('profiles').value=$('profile').value=s.current
+ $('url').value=''
+ $('interval').value=s.interval
+ }
+ last=s
+ $('restart').disabled=!s.enabled
+ countries(init)
+}
+function countries(init){
+ const nodes=$('nodes')
+ const a=$('profiles').value===last.current&&!$('url').value?last.countries:[]
+ if(init||nodes.dataset.list!==JSON.stringify(a)){
+ nodes.dataset.list=JSON.stringify(a)
+ nodes.replaceChildren(...a.map(n=>new Option(n,n)))
+ if(!a.length)nodes.add(new Option('Автовыбор при первом запуске',''))
+ nodes.disabled=!a.length
+ if(a.includes(last.country))nodes.value=last.country
+ }
+}
+$('profiles').onchange=()=>{$('profile').value=$('profiles').value;$('url').value='';countries(true)}
+$('url').oninput=()=>countries(true)
+for(const b of document.querySelectorAll('button')) b.onclick=async()=>{
+ const action=b.dataset.a
+ if(action==='delete'&&!confirm('Удалить подписку?'))return
+ b.disabled=true
+ try{
+ const r=await fetch('/',{method:'POST',headers:{'X-Beryl':'1'},body:JSON.stringify({action,name:$('profile').value,url:$('url').value,country:$('nodes').value,interval:$('interval').value})})
+ if(!r.ok) return alert('Проверьте название, HTTPS-ссылку, сервер и интервал. Для обновления запустите VPN.')
+ await load(action!=='refresh')
+ }finally{b.disabled=false}
+}
+load(true);setInterval(()=>load(false),5000)
+</script></html>
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl.py" <<'BERYL_FILE'
+from beryl_countries import options,resolve
+import base64, ipaddress, json, os, re, subprocess, sys, tempfile, uuid
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs, unquote_plus
+D=Path('/tmp/beryl-vpn')
+os.umask(0o077)
+def save(name,obj):
+    fd,p=tempfile.mkstemp(dir=D)
+    with os.fdopen(fd,'w') as f:
+        json.dump(obj,f); f.flush(); os.fsync(f.fileno())
+    os.replace(p,D/name)
+def read(name): return json.loads((D/name).read_text())
+def fetch(u):
+    v=urlsplit(u)
+    if v.scheme!='https' or not v.hostname or v.username or v.password: raise ValueError('HTTPS required')
+    return subprocess.check_output(['curl','-fsS','--proto','=https','--max-time','120','--max-filesize','20000000','--config','-'],input=('url = '+json.dumps(u)+'\n').encode())
+def json_subscription(raw):
+    entries=json.loads(raw)
+    if not isinstance(entries,list) or not 1<=len(entries)<=100:
+        raise ValueError('Expected JSON array of server configurations')
+    result=[]
+    for i,entry in enumerate(entries):
+        try:
+            proxy,=[o for o in entry['outbounds'] if o.get('tag')=='proxy']
+            if set(proxy)!={'tag','protocol','settings','streamSettings'}: raise ValueError('schema check 9')
+            stream=proxy['streamSettings']
+            proto=proxy['protocol']
+            net=stream['network']; sec=stream['security']
+            if (proto,net,sec) not in [('vless','grpc','reality'),('vless','tcp','reality'),('vless','grpc','tls'),('hysteria','hysteria','tls')]: raise ValueError('schema check 13')
+            settings=proxy['settings']
+            if proto=='vless':
+                if set(settings)!={'vnext'}: raise ValueError('schema check 16')
+                e,=settings['vnext']
+                if set(e)!={'address','port','users'}: raise ValueError('schema check 18')
+                user,=e['users']
+                if set(user)-{'id','encryption','flow'}: raise ValueError('unexpected user fields')
+                if not isinstance(user.get('encryption'),str): raise ValueError('invalid encryption type')
+                uuid.UUID(user['id'])
+            else:
+                e=settings
+                if set(e)!={'address','port','version'}: raise ValueError('schema check 25')
+            if type(e['port']) is not int or not 1<=e['port']<=65535 or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',e['address']): raise ValueError('schema check 26')
+            try: addr=ipaddress.ip_address(e['address'])
+            except ValueError:
+                if '.' not in e['address'] or e['address'].lower().rstrip('.').endswith(('.local','.lan','.localhost','.internal')) or re.fullmatch(r'[0-9.]+',e['address']): raise ValueError('schema check 29')
+            else:
+                if not addr.is_global or addr.is_multicast: raise ValueError('schema check 31')
+            transport={'grpc':'grpcSettings','tcp':'tcpSettings','hysteria':'hysteriaSettings'}[net]
+            security=sec+'Settings'
+            if set(stream)-{'network','security',transport,security,'finalmask'}: raise ValueError('schema check 34')
+            allowed={'grpcSettings':{'serviceName','authority','mode'},'tcpSettings':set(),'hysteriaSettings':{'version','auth'},'realitySettings':{'serverName','publicKey','shortId','fingerprint'},'tlsSettings':{'serverName','fingerprint','alpn','verifyPeerCertByName'}}
+            for k in (transport,security):
+                if set(stream.get(k,{}))-allowed[k]: raise ValueError('schema check 37')
+            if not stream[security].get('serverName'): raise ValueError('schema check 38')
+            if sec=='reality' and not all(stream[security].get(k) for k in ('publicKey','fingerprint')): raise ValueError('schema check 39')
+            if 'finalmask' in stream and set(stream['finalmask'])-({'quicParams'} if proto=='hysteria' else {'tcp'}): raise ValueError('schema check 40')
+            if len(json.dumps(proxy))>16000: raise ValueError('schema check 41')
+            result.append({'name':str(entry.get('remarks','Server '+str(i+1)))[:200],'proxy':proxy})
+        except (ValueError,KeyError,TypeError,AttributeError) as exc:
+            result.append({'name':'Недоступен — несовместимый формат','proxy':None})
+    return result
+def subscription(u):
+    raw=fetch(u).strip()
+    if raw.startswith(b'\xef\xbb\xbf'): raw=raw[3:].strip()
+    if raw.startswith(b'['): return json_subscription(raw)
+    if raw.startswith(b'vless://'):
+        decoded=raw.decode('utf-8')
+    else:
+        b=b''.join(raw.split())
+        try:
+            decoded=base64.b64decode(b+b'='*(-len(b)%4),altchars=b'-_',validate=True).decode('utf-8')
+        except (ValueError, UnicodeError):
+            kind='HTML' if raw.startswith(b'<') else 'JSON' if raw.startswith((b'{',b'[')) else 'unknown'
+            raise ValueError('Unsupported subscription response: '+kind+'; expected VLESS lines or Base64') from None
+    result=[]
+    for line in decoded.splitlines():
+        if not line.strip(): continue
+        v=urlsplit(line.strip()); q=parse_qs(v.query,keep_blank_values=True,strict_parsing=True)
+        def g(k,d=''): return q.get(k,[d])[0]
+        if v.scheme!='vless' or v.password or not v.hostname or not v.port or any(len(x)!=1 for x in q.values()) or set(q)-set('type security encryption flow fp pbk sni sid spx'.split()): raise ValueError('Unsupported subscription')
+        if [g(k) for k in ('type','security','flow','encryption')]!=['tcp','reality','xtls-rprx-vision','none'] or not all(g(k) for k in ('fp','pbk','sni')): raise ValueError('Unsupported transport')
+        result.append({'name':unquote_plus(v.fragment),'proxy':{'tag':'proxy','protocol':'vless','settings':{'vnext':[{'address':v.hostname,'port':v.port,'users':[{'id':str(uuid.UUID(v.username)),'encryption':'none','flow':g('flow')}]}]},'streamSettings':{'network':'tcp','security':'reality','realitySettings':{'fingerprint':g('fp'),'serverName':g('sni'),'publicKey':g('pbk'),'shortId':g('sid'),'spiderX':g('spx','/')}}}})
+    if not 1<=len(result)<=100: raise ValueError('Invalid server count')
+    return result
+def whitelist():
+    root='https://raw.githubusercontent.com/'
+    def lines(path):
+        return [s.split('#',1)[0].strip() for s in fetch(root+path).decode().splitlines() if s.split('#',1)[0].strip()]
+    domains=sorted(set(s.lower().encode('idna').decode() for s in lines('hxehex/russia-mobile-internet-whitelist/HEAD/whitelist.txt')))
+    if any(not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+',s) for s in domains): raise ValueError('Invalid domain')
+    nets=[]
+    for path in ['hxehex/russia-mobile-internet-whitelist/HEAD/ipwhitelist.txt','escapingworm/russia-whitelist/HEAD/ru-whitelist-cidr.txt']:
+        for s in lines(path):
+            n=ipaddress.ip_network(s)
+            if n.version!=4 or not n.is_global or n.is_multicast or n.prefixlen<16: raise ValueError('Invalid network')
+            nets.append((int(n.network_address),int(n.broadcast_address)))
+    merged=[]
+    for a,b in sorted(nets):
+        if merged and a<=merged[-1][1]+1:
+            merged[-1][1]=max(merged[-1][1],b)
+        else: merged.append([a,b])
+    del nets
+    def networks():
+        for a,b in merged:
+            yield from ipaddress.summarize_address_range(ipaddress.IPv4Address(a),ipaddress.IPv4Address(b))
+    ips=[]
+    count=0
+    for n in networks():
+        if n.prefixlen<16: raise ValueError()
+        ips.append(str(n))
+        count+=n.num_addresses
+    nets=ips
+
+    if not (500<=len(domains)<=5000 and 70000<=len(nets)<=250000 and 150000<=count<=750000): raise ValueError('Whitelist bounds')
+    return {'domains':domains,'ip':[str(n) for n in nets],'addresses':count}
+def config(db,server):
+    return {'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':10808,'protocol':'socks','settings':{'udp':True}},{'listen':'127.0.0.1','port':12345,'protocol':'dokodemo-door','settings':{'network':'tcp,udp','followRedirect':True},'streamSettings':{'sockopt':{'tproxy':'tproxy'}},'sniffing':{'enabled':True,'destOverride':['http','tls','quic'],'routeOnly':True}}],'outbounds':[server['proxy'],{'tag':'direct','protocol':'freedom'},{'tag':'block','protocol':'blackhole'}],'routing':{'domainStrategy':'IPOnDemand','rules':[{'type':'field','domain':['domain:max.ru','domain:oneme.ru'],'outboundTag':'direct'},{'type':'field','domain':['full:'+d for d in db['domains']],'outboundTag':'direct'},{'type':'field','ip':db['ip'],'outboundTag':'direct'},{'type':'field','network':'tcp,udp','outboundTag':'proxy'}]}}
+import time, signal, gzip, hashlib
+def setting(key):
+    cfg=json.loads(Path('/etc/beryl/settings').read_text())
+    return cfg['profiles'][cfg['current']] if key=='url' else cfg[key]
+
+def status(message,names):
+    if names:
+        save('choices',{'key':hashlib.sha256(setting('url').encode()).hexdigest(),'names':names})
+    save('status',dict(time=time.strftime('%d.%m %H:%M'),message=message,names=names,country=message.split(' · ')[1] if message.startswith('Работает · ') else ''))
+    (D/'status').chmod(0o600)
+
+cache=Path('/etc/beryl/last-good.gz')
+def identity():
+    return hashlib.sha256(json.dumps([setting('url'),setting('server')]).encode()).hexdigest()
+
+def persist(names,summary,next_boot):
+    blob=json.dumps([identity(),names,summary,next_boot],sort_keys=True,separators=(',',':')).encode()
+    packed=gzip.compress(blob,compresslevel=1,mtime=0)
+    if cache.exists() and cache.read_bytes()==packed:
+        return
+    tmp=cache.with_suffix('.new')
+    with tmp.open('wb') as f:
+        f.write(packed)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(cache)
+
+API='127.0.0.1:10085'
+
+import beryl_sites as sites
+
+def prepare(cfg,personal=None):
+    # Explicit listener survives a complete replacement of routing rules.
+    cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
+    cfg['inbounds']=[{'tag':'health','listen':'127.0.0.1','port':10809,'protocol':'socks','settings':{'auth':'noauth'}},cfg['inbounds'][-1]]
+    rules=cfg['routing']['rules']
+    if rules[0].get('inboundTag')!=['health']:
+        rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'proxy'})
+    sites.merge(rules,sites.load() if personal is None else personal)
+    for rule in rules:
+        rule.pop('ruleTag',None)
+    revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
+    for i,rule in enumerate(rules):
+        rule['ruleTag']=f'beryl-{revision}-{i}'
+    return cfg
+
+def rpc(method,*args):
+    return subprocess.check_output(['xray','api',method,'-s',API,'-t','45',*args],
+                                   stderr=subprocess.DEVNULL,timeout=60)
+
+def verify_rules(routing):
+    expected=[(r['ruleTag'],r['outboundTag']) for r in routing['rules']]
+    actual=[(r['ruleTag'],r['tag']) for r in json.loads(rpc('lsrules'))['rules']]
+    if actual!=expected:
+        raise RuntimeError('Unexpected routing version')
+
+def replace_rules(routing):
+    path=D/'routing.json'
+    save(path.name,{'routing':routing})
+    try:
+        rpc('adrules',str(path))
+        verify_rules(routing)
+    finally:
+        path.unlink(missing_ok=True)
+
+def update_live(current,routing):
+    old=current['routing']
+    if old==routing:
+        verify_rules(old)
+        return False
+    try:
+        replace_rules(routing)
+        save('active.json',dict(current,routing=routing))
+    except Exception:
+        replace_rules(old)
+        raise
+    return True
+
+def arm():
+    if not (D/'armed').exists():
+        subprocess.run(['/usr/libexec/beryl-fw','start'],check=True)
+        (D/'armed').write_text(Path('/proc/uptime').read_text().split()[0])
+
+def main():
+    D.mkdir(mode=0o755,exist_ok=True)
+    D.chmod(0o700)
+    refresh=Path('/tmp/beryl.refresh')
+    child=None
+    names=[]
+    due=0
+    interval=int(setting('interval') or 24)*3600
+    def stop(*args):
+        raise SystemExit
+    signal.signal(signal.SIGTERM,stop)
+    def run():
+        return subprocess.Popen(['xray','run','-config',str(D/'active.json')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    summary=''
+    applied=None
+    retry_sites=0
+    (D/'sites-state').unlink(missing_ok=True)
+    wanted=setting('server')
+    template=None
+    try:
+        if cache.exists():
+            try:
+                key,oldnames,description,cached=json.loads(gzip.decompress(cache.read_bytes()))
+                template=cached
+                if key==identity():
+                    wanted=resolve(oldnames,wanted)
+                    if ' · ' in description and '№' not in description:
+                        wanted=description.split(' · ')[1]
+                    description=re.sub(r'№[0-9]+',lambda _:wanted,description)
+                    template=None
+                    personal=sites.load()
+                    save('active.json',prepare(cached,personal))
+                    child=run()
+                    for attempt in range(100):
+                        if child.poll() is not None:
+                            child=None
+                            raise RuntimeError()
+                        if any(':3039 ' in Path('/proc/net/'+proto).read_text() for proto in ('tcp','tcp6')):
+                            break
+                        time.sleep(.1)
+                    arm()
+                    applied=personal
+                    save('sites-state',dict(applied=applied))
+                    names,summary=oldnames,description
+                    status(summary+' · из памяти',names)
+                    due=time.monotonic()+60 if interval else float('inf')
+                del cached
+            except Exception:
+                due=0
+        while True:
+            if child and child.poll() is not None:
+                status('Xray остановился',names)
+                sys.exit(1)
+            if child and time.monotonic()>=retry_sites:
+                try:
+                    personal=sites.load()
+                    if personal!=applied:
+                        current=read('active.json')
+                        updated=prepare(read('active.json'),personal)
+                        update_live(current,updated['routing'])
+                        del current,updated
+                        applied=personal
+                        save('sites-state',dict(applied=applied))
+                except Exception:
+                    retry_sites=time.monotonic()+15
+                    save('sites-state',dict(error=True))
+            if time.monotonic()>=due or refresh.exists():
+                refresh.unlink(missing_ok=True)
+                phase='подписка'
+                try:
+                    status(summary+' · обновление подписки' if child else 'Загрузка подписки',names)
+                    current=read('active.json') if child else None
+                    note=''
+                    try:
+                        import beryl_health as health
+                        if not child and template is not None and os.environ.get('BERYL_RESERVE')=='1':
+                            entries=health.load()
+                        else:
+                            try:
+                                source=setting('url')
+                                entries=subscription(source)
+                                if source!=setting('url'): raise ValueError()
+                                try: health.store(entries)
+                                except OSError: pass
+                            except Exception:
+                                entries=health.load()
+                                note=' · подписка из памяти'
+                        names=[e['name'] for e in entries]
+                        phase='сервер недоступен'
+                        wanted=resolve(names,wanted)
+                        index=options(names).get(wanted,-1)
+                        if not 0<=index<len(entries) or not entries[index]['proxy']:
+                            raise ValueError()
+                        selected=entries[index]
+                    except Exception:
+                        if not child: raise
+                        selected={'proxy':current['outbounds'][0]}
+                        note=' · '+phase+' — текущий узел сохранён'
+                    phase='белый список'
+                    status(summary+' · фоновое обновление списков' if child else 'Подключение · '+wanted,names)
+                    personal=sites.load()
+                    fast=not child and template is not None
+                    if fast:
+                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]),personal)
+                        counts=description.split(' · ',2)[-1]
+                        db=None
+                    else:
+                        db=whitelist()
+                        cfg=prepare(config(db,selected),personal)
+                        counts=f"{len(db['domains'])} доменов · {db['addresses']} IP"
+
+                    cfg['inbounds'][-1]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
+                    save('next.json',cfg)
+                    phase='проверка Xray'
+                    subprocess.run(['xray','run','-test','-config',str(D/'next.json')],check=True,timeout=90,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    if child:
+                        # Both scheduled and manual refresh preserve the running outbound.
+                        phase='применение правил Xray'
+                        changed=update_live(current,cfg['routing'])
+                        (D/'next.json').unlink(missing_ok=True)
+                        result='правила обновлены' if changed else 'правила без изменений'
+                        if current['outbounds']!=cfg['outbounds']:
+                            note=' · новые параметры узла при следующем запуске'
+                    else:
+                        phase='запуск Xray'
+                        (D/'next.json').replace(D/'active.json')
+                        child=run()
+                        time.sleep(2)
+                        if child.poll() is not None:
+                            child=None
+                            raise RuntimeError()
+                        result='обновлено'
+                    phase='маршрутизация'
+                    arm()
+                    applied=personal
+                    save('sites-state',dict(applied=applied))
+                    summary=f"Работает · {wanted} · {counts}"
+                    phase='сохранение на следующий запуск'
+                    persist(names,summary,cfg)
+                    status(summary+' · '+result+note,names)
+                    template=None
+                    del cfg,db,current
+                    due=time.monotonic()+(60 if fast or note==' · подписка из памяти' else interval) if interval else float('inf')
+                except Exception:
+                    status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
+                    due=time.monotonic()+60 if interval else float('inf')
+            time.sleep(2)
+    finally:
+        if child and child.poll() is None:
+            child.terminate()
+            child.wait()
+if __name__=='__main__':
+    main()
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_countries.py" <<'BERYL_FILE'
+def options(names):
+    result={}
+    for i,name in enumerate(names):
+        if name.startswith('Недоступен —'): continue
+        base=' '.join(name.split()).replace(' · ',' — ')[:180] or 'Сервер'
+        if base.isdecimal(): base='Сервер '+base
+        label=base
+        n=1
+        while label in result:
+            n+=1
+            label=f'{base} ({n})'
+        result[label]=i
+    return result
+
+def resolve(names,choice):
+    choices=options(names)
+    if choice.isdecimal() and 0<int(choice)<=len(names):
+        return next((k for k,i in choices.items() if i==int(choice)-1),'')
+    return choice or next(iter(choices),'')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_health.py" <<'BERYL_FILE'
+"""One bounded health round. No writes to settings or firewall here."""
+import subprocess as sp, socket, time, sys, json, os, hashlib
+from pathlib import Path
+import beryl as b
+
+pool=Path('/etc/beryl/reserve')
+def key():
+    return hashlib.sha256(b.setting('url').encode()).hexdigest()
+
+def store(entries):
+    if not any(e['proxy'] for e in entries): return
+    blob=json.dumps(dict(key=key(),entries=entries),sort_keys=True).encode()
+    if pool.exists() and pool.read_bytes()==blob: return
+    tmp=pool.with_suffix('.tmp')
+    with tmp.open('wb') as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(pool)
+
+def load():
+    data=json.loads(pool.read_bytes())
+    if data['key']!=key(): raise ValueError()
+    return data['entries']
+
+def online(port,reverse=False):
+    urls=['https://www.google.com/generate_204','https://www.cloudflare.com/cdn-cgi/trace']
+    for url in (urls[::-1] if reverse else urls):
+        try:
+            r=sp.run(['curl','-q','-fsS','--noproxy','','--max-time','5','--proxy',
+                      'socks5h://127.0.0.1:'+str(port),'-o','/dev/null','-w','%{http_code}',url],
+                      capture_output=True,timeout=7)
+            if r.returncode==0 and r.stdout in (b'200',b'204'): return True
+        except (OSError,sp.TimeoutExpired): pass
+    return False
+
+def candidate(proxy):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+    cfg=dict(log={'loglevel':'none'},inbounds=[dict(listen='127.0.0.1',port=port,
+             protocol='socks',settings={'auth':'noauth'})],outbounds=[proxy])
+    x=sp.Popen(['xray','run','-config','stdin:'],stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    try:
+        x.stdin.write(json.dumps(cfg).encode())
+        x.stdin.close()
+        time.sleep(.8)
+        return x.poll()==None and online(port) and online(port,True) and x.poll()==None
+    finally:
+        if x.poll()==None:
+            x.terminate()
+            try: x.wait(timeout=3)
+            except sp.TimeoutExpired:
+                x.kill()
+                x.wait()
+
+def roundtrip(request):
+    if online(10809): return {'ok':True}
+    if request['fails']<2: return {'ok':False}
+    try: entries=load()
+    except (OSError,ValueError,KeyError):
+        entries=b.subscription(b.setting('url'))
+        store(entries)
+    choices=b.options([e['name'] for e in entries])
+    current=b.resolve([e['name'] for e in entries],request['current'])
+    try:
+        recent=b.read('probe')
+        results=recent['results'] if recent['key']==key() else {}
+    except Exception: results={}
+    def rank(n):
+        r=results.get(n,{})
+        return (n in request['cool'],not r.get('ok',True),r.get('ms',9999))
+    order=sorted([n for n in choices if n!=current],key=rank)
+    if not order: return {'empty':True}
+    start=request['offset']%len(order)
+    for n in (order[start:]+order[:start])[:2]:
+        try:
+            if candidate(entries[choices[n]]['proxy']):
+                if online(10809): return {'ok':True}
+                return {'switch':n}
+        except Exception: pass
+    return {'unavailable':True}
+
+if __name__=='__main__':
+    try: result=roundtrip(json.load(sys.stdin))
+    except Exception: result={'error':True}
+    print(json.dumps(result))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_sites.py" <<'BERYL_FILE'
+"""Personal direct domains, shared across subscriptions."""
+import os,re,tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+path=Path('/etc/beryl/sites')
+builtins=['domain:max.ru','domain:oneme.ru','domain:ozon.ru','domain:ozone.ru']
+
+def normalize(text):
+    if not isinstance(text,str) or len(text)>12000: raise ValueError('size')
+    result={}
+    for i,line in enumerate(text.splitlines(),1):
+        raw=line.strip()
+        if not raw: continue
+        try:
+            if any(c.isspace() or ord(c)<32 or c=='\\' for c in raw): raise ValueError()
+            u=urlsplit(raw if '://' in raw else 'https://'+raw)
+            if u.scheme not in ('http','https') or not u.hostname or u.username is not None or u.port==0:
+                raise ValueError()
+            host=u.hostname.removeprefix('*.').encode('idna').decode('ascii').lower().removesuffix('.')
+            labels=host.split('.')
+            if len(host)>253 or len(labels)<2 or labels[-1].isdigit(): raise ValueError()
+            if any(not re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in labels):
+                raise ValueError()
+            result[host]=True
+        except (ValueError,UnicodeError): raise ValueError(str(i)) from None
+    if len(result)>200 or len('\n'.join(result))>12000: raise ValueError('size')
+    return list(result)
+
+def load():
+    try: return normalize(path.read_text())
+    except FileNotFoundError: return []
+
+def store(text):
+    names=normalize(text)
+    fd,tmp=tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write('\n'.join(names))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return names
+
+def merge(rules,names):
+    for r in rules:
+        if r.get('outboundTag')=='direct' and 'domain:max.ru' in r.get('domain',[]):
+            r['domain']=list(dict.fromkeys(builtins+['domain:'+n for n in names]))
+            return
+    raise ValueError('Missing service rule')
+BERYL_FILE
+mkdir -p "$W/luci/usr/libexec"
+cat > "$W/luci/usr/libexec/beryl_ip.py" <<'BERYL_FILE'
+"""Public IPv4 lookups requested by LuCI. Cache in RAM per active tunnel."""
+import fcntl,ipaddress,subprocess as sp,sys,time
+import beryl as b
+
+def lookup(route):
+    opts=['--noproxy','*'] if route=='wan' else ['--noproxy','','--proxy','socks5h://127.0.0.1:10809']
+    for url in ('https://api.ipify.org','https://ipv4.icanhazip.com'):
+        try:
+            r=sp.run(['curl','-q','-4fsS','--max-time','5','--max-filesize','128',*opts,url],
+                     capture_output=True,timeout=7,check=True)
+            addr=ipaddress.IPv4Address(r.stdout.decode().strip())
+            if addr.is_global and not addr.is_multicast: return str(addr)
+        except (ValueError,OSError,sp.SubprocessError): pass
+    return ''
+
+def cached(route,key):
+    name='ip-'+route
+    try:
+        record=b.read(name)
+        if record['key']==key and time.monotonic()<record['until']: return record['ip']
+    except (OSError,ValueError,KeyError): pass
+    with (b.D/(name+'.lock')).open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: return None
+        sp.Popen([sys.executable,'-B',__file__,route,key],stdin=sp.DEVNULL,stdout=sp.DEVNULL,
+                 stderr=sp.DEVNULL,start_new_session=True,pass_fds=(lock.fileno(),))
+    return None
+
+def state(data):
+    if data.get('error'): return
+    try:
+        data['wan_ip']=cached('wan','direct')
+        if data.get('enabled') and data.get('message','').startswith('Работает · '):
+            st=(b.D/'active.json').stat()
+            data['vpn_ip']=cached('vpn',str(st.st_ino)+'-'+str(st.st_mtime_ns))
+    except OSError: pass
+
+if __name__=='__main__':
+    route,key=sys.argv[1:]
+    ip=lookup(route)
+    b.save('ip-'+route,dict(ip=ip,key=key,until=time.monotonic()+(60 if ip else 10)))
+BERYL_FILE
+mkdir -p "$W/luci/usr/libexec"
+cat > "$W/luci/usr/libexec/beryl_probe.py" <<'BERYL_FILE'
+"""One subscription check, independent of the routing service."""
+import fcntl, hashlib, json, os, re, socket, statistics, subprocess as sp, sys, time
+from pathlib import Path
+import beryl as b
+
+def key(url):
+    return hashlib.sha256(url.encode()).hexdigest()
+
+def lock():
+    f=(b.D/'probe.lock').open('a')
+    try:
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+
+def state(s):
+    if not s.get('current'): return
+    try:
+        data=b.read('probe')
+        if data.pop('key')!=key(b.setting('url')): return
+        if data.get('running'):
+            f=lock()
+            if f:
+                f.close()
+                data.update(running=False,error='Проверка прервана')
+        s['probe']=data
+    except (OSError,ValueError,KeyError): pass
+
+def start(name):
+    cfg=json.loads(Path('/etc/beryl/settings').read_text())
+    if not name or name!=cfg['current']: raise ValueError()
+    f=lock()
+    if not f: return
+    with f:
+        b.save('probe',dict(key=key(cfg['profiles'][name]),running=True,results={}))
+        sp.Popen([sys.executable,'-B',__file__,str(f.fileno())],pass_fds=(f.fileno(),),
+                 start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+def latency(proxy):
+    tcp=proxy['protocol']=='vless'
+    e=proxy['settings']['vnext'][0] if tcp else proxy['settings']
+    addr=socket.gethostbyname(e['address'])
+    try:
+        out=sp.run(['ping','-c','3','-W','1','-w','3',addr],capture_output=True,timeout=5).stdout
+    except sp.TimeoutExpired as exc:
+        out=exc.stdout or b''
+    except OSError:
+        out=b''
+    values=[float(v) for v in re.findall(rb'time[=<]([\d.]+)',out)]
+    if values: return dict(ms=round(statistics.median(values)),kind='ICMP')
+    if tcp:
+        for i in range(3):
+            t=time.monotonic()
+            try:
+                with socket.create_connection((addr,e['port']),1.5):
+                    values.append(1000*(time.monotonic()-t))
+            except OSError: pass
+        if values: return dict(ms=round(statistics.median(values)),kind='TCP')
+    return {}
+
+def check(proxy):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+    cfg=dict(log={'loglevel':'none'},inbounds=[dict(listen='127.0.0.1',port=port,
+             protocol='socks',settings={'auth':'noauth'})],outbounds=[proxy])
+    x=sp.Popen(['xray','run','-config','stdin:'],stdin=sp.PIPE)
+    try:
+        x.stdin.write(json.dumps(cfg).encode())
+        x.stdin.close()
+        time.sleep(.8)
+        for url in ('https://www.cloudflare.com/cdn-cgi/trace','https://www.google.com/generate_204'):
+            if x.poll()!=None: break
+            r=sp.run(['curl','-q','-fsS','--noproxy','','--max-time','7','--proxy',
+                      'socks5h://127.0.0.1:'+str(port),'-o','/dev/null','-w','%{http_code}',url],
+                      stdout=sp.PIPE,timeout=10)
+            if r.returncode==0 and r.stdout in (b'200',b'204') and x.poll()==None: return True
+        return False
+    finally:
+        if x.poll()==None:
+            x.terminate()
+            try: x.wait(timeout=3)
+            except sp.TimeoutExpired:
+                x.kill()
+                x.wait()
+
+def main():
+    data=b.read('probe')
+    try:
+        url=b.setting('url')
+        if key(url)!=data['key']: raise ValueError()
+        entries=b.subscription(url)
+        choices=b.options([e['name'] for e in entries])
+        if not choices: raise ValueError()
+        data['total']=len(choices)
+        b.save('probe',data)
+        for label,i in choices.items():
+            if key(b.setting('url'))!=data['key']: raise ValueError()
+            proxy=entries[i]['proxy']
+            try: result=latency(proxy)
+            except Exception: result={}
+            try: result['ok']=check(proxy)
+            except Exception: result['ok']=False
+            data['results'][label]=result
+            b.save('probe',data)
+    except Exception:
+        data['error']='Не удалось проверить подписку. Проверьте подключение и повторите.'
+    finally:
+        data.update(running=False,time=time.strftime('%d.%m %H:%M'))
+        b.save('probe',data)
+
+if __name__=='__main__': main()
+BERYL_FILE
+mkdir -p "$W/luci/usr/libexec/rpcd"
+cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
+#!/usr/bin/python3
+import sys,json
+keys=['name','action','country','interval','url','sites']
+if sys.argv[1]=='list':
+ print(json.dumps({'state':{},'apply':dict.fromkeys(keys,'')}))
+ sys.exit()
+import subprocess,ssl,http.client,base64
+try:
+ sys.path.insert(0,'/usr/libexec')
+ sys.dont_write_bytecode=True
+ import beryl_probe,beryl_sites
+ ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
+ ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
+ conn=http.client.HTTPSConnection(ip,9443,timeout=12,context=ctx)
+ auth=base64.b64encode(b'admin:'+open('/etc/beryl/password','rb').read().strip()).decode()
+ headers={'Authorization':'Basic '+auth,'X-Beryl':'1'}
+ if sys.argv[2]=='state':
+  conn.request('GET','/state',headers=headers)
+ else:
+  args=json.load(sys.stdin)
+  if args.get('action')=='sites':
+   try: print(json.dumps({'sites':beryl_sites.store(args.get('sites'))}))
+   except ValueError as exc: print(json.dumps({'error':str(exc)}))
+   sys.exit()
+  if args.get('action')=='probe':
+   beryl_probe.start(args.get('name'))
+   print('{}')
+   sys.exit()
+  conn.request('POST','/',json.dumps({k:args.get(k,'') for k in keys}),headers)
+ r=conn.getresponse()
+ data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
+ if sys.argv[2]=='state':
+  data['sites']=beryl_sites.load()
+  try: applied=beryl_probe.b.read('sites-state')
+  except (OSError,ValueError): applied={}
+  data['sites_status']=('off' if not data.get('enabled') else 'error' if applied.get('error')
+                        else 'active' if applied.get('applied')==data['sites'] else 'pending')
+  beryl_probe.state(data)
+  import beryl_ip
+  beryl_ip.state(data)
+ print(json.dumps(data))
+except Exception:
+ print('{"error":"offline"}')
+BERYL_FILE
+mkdir -p "$W/luci/usr/share/luci/menu.d"
+cat > "$W/luci/usr/share/luci/menu.d/beryl.json" <<'BERYL_FILE'
+{"admin/network/beryl":{"title":"Kolynchek VPN","order":65,"action":{"type":"view","path":"beryl"},"depends":{"acl":["luci-app-beryl"]}}}
+BERYL_FILE
+mkdir -p "$W/luci/usr/share/rpcd/acl.d"
+cat > "$W/luci/usr/share/rpcd/acl.d/beryl.json" <<'BERYL_FILE'
+{"luci-app-beryl":{"description":"Manage Kolynchek VPN","read":{"ubus":{"beryl":["state"]}},"write":{"ubus":{"beryl":["apply"]}}}}
+BERYL_FILE
+mkdir -p "$W/luci/www/luci-static/resources/view"
+cat > "$W/luci/www/luci-static/resources/view/beryl.js" <<'BERYL_FILE'
+'use strict';
+'require view';
+'require rpc';
+'require poll';
+'require ui';
+var state=rpc.declare({nobatch:true,object:'beryl',method:'state'});
+var writeSites=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['action','sites']});
+var apply=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['name','action','country','interval','url']});
+return view.extend({
+ handleSave:null,handleSaveApply:null,handleReset:null,
+ load:function(){return state()},
+ render:function(data){
+  var profiles=E('select'), name=E('input',{placeholder:'Основная'}), url=E('input',{type:'password',autocomplete:'new-password',placeholder:'https://…'}),
+  interval=E('input',{type:'number',min:0,max:720}), nodes=E('select'), status=E('p'), last, switching=false;
+  const wanIP=E('strong'),vpnIP=E('strong',{'aria-live':'polite'}),ipNote=E('span');
+  const ipBlock=E('div',{style:'display:flex;flex-wrap:wrap;gap:8px 26px;padding:10px 12px;margin:0 0 14px;border:1px solid #8885;border-radius:6px;font-variant-numeric:tabular-nums'},[
+   E('span',{},['Внешний IP без VPN · ',wanIP]),E('span',{},['IP через VPN · ',vpnIP]),ipNote]);
+  function displayIP(ip){return ip==null?'Проверка…':ip||'Нет ответа'}
+  function row(label,field){return E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},label),E('div',{class:'cbi-value-field'},[field])])}
+  function update(s,init){
+   const phase=!s.auto?'Xray запущен, проверка отключена':
+    (s.health||'').startsWith('Туннель доступен')?'VPN работает':
+    s.health==='Ожидание проверки'?'Xray запущен, ждём проверки HTTPS':
+    (s.health||'').startsWith('Туннель не отвечает')?'Туннель не отвечает':'Нет подтверждения связи';
+   if(!switching)status.textContent=s.error?'Панель Beryl недоступна':(s.time||'')+' '+(s.message||'').replace(/^Работает · /,phase+' · ');
+   wanIP.textContent=s.error?'—':displayIP(s.wan_ip);
+   if(!switching){
+    vpnIP.textContent=s.error?'—':!s.enabled?'Выключен':
+     s.vpn_ip===undefined?'Ожидание туннеля…':displayIP(s.vpn_ip);
+    ipNote.textContent=s.vpn_ip&&s.vpn_ip===s.wan_ip?'Адреса совпадают':'';
+   }
+   if(s.error)return;
+   if(init){
+    profiles.replaceChildren(new Option('Новая подписка',''));
+    (s.profiles||[]).forEach(function(n){profiles.add(new Option(n,n))});
+    profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
+   }
+   last=s;showSites(s);
+   automatic.checked=!!s.auto;
+   health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
+    [s.health,s.event].filter(Boolean).join(' · ');
+   const available=profiles.value===s.current && !url.value ? (s.countries||[]) : [];
+   const key=JSON.stringify(available);
+   if(init||nodes.dataset.key!==key){
+    nodes.dataset.key=key;
+    nodes.replaceChildren();
+    if(!available.length) nodes.add(new Option('Автовыбор при первом запуске',''));
+    available.forEach(n=>nodes.add(new Option(n,n)));
+    nodes.disabled=!available.length;
+    if(available.includes(s.country))nodes.value=s.country;
+   }
+   const probe=s.probe||{}, results=probe.results||{}, done=Object.values(results);
+   const active=profiles.value===s.current && !url.value && !!s.current;
+   test.disabled=!active||!!probe.running;
+   test.textContent=probe.running?'Проверка…':'Проверить все серверы';
+   info.textContent=!active?'Сначала сохраните подписку.':probe.error||
+    (probe.running?(probe.total?'Проверено '+done.length+' из '+probe.total:'Загрузка подписки…'):
+     probe.time?probe.time+' · Работают '+done.filter(r=>r.ok).length+' из '+done.length:'');
+   available.forEach(function(n,i){
+    const r=results[n];
+    const label=!r?n+(probe.running?' · ожидает':''):(r.ok?'🟢 ':'🔴 ')+n+' · '+
+      (r.ms==null?'нет ответа':r.ms+' мс '+r.kind);
+    if(nodes.options[i].text!==label)nodes.options[i].text=label;
+   });
+   if(!switching && s.enabled && available.includes(s.country))nodes.value=s.country;
+   nodes.disabled=switching||!available.length;
+   controls();
+  }
+  function controls(){
+   const dirty=!last.current||profiles.value!==last.current||name.value!==last.current||
+     !!url.value||String(interval.value)!==String(last.interval);
+   const show=(el,on)=>{el.style.display=on?'':'none'};
+   show(start,dirty||!last.enabled);
+   start.textContent=dirty?'Сохранить и запустить':'Включить VPN';
+   show(stop,last.enabled);
+   show(refresh,last.enabled);
+   show(restart,last.enabled);
+   show(save,dirty);
+   save.textContent=last.enabled?'Сохранить и выключить VPN':'Сохранить без запуска';
+   show(remove,!!profiles.value);
+   show(more,last.enabled||dirty||!!profiles.value);
+   start.disabled=save.disabled=!name.value.trim()||(!profiles.value&&!url.value.trim());
+   refresh.disabled=/обновление подписки|фоновое обновление/.test(last.message||'');
+   refresh.textContent=refresh.disabled?'Обновление…':'Обновить списки и подписку';
+  }
+  nodes.onchange=async function(){
+   const target=nodes.value, profile=profiles.value;
+   if(switching||!last.enabled||!target||target===last.country||profile!==last.current||url.value)return;
+   switching=true;
+   vpnIP.textContent='Проверка…';
+   ipNote.textContent='';
+   nodes.disabled=true;
+   status.textContent='Переключение на '+target+'…';
+   try{
+    const saved=await state();
+    if(saved.error||!saved.enabled||saved.current!==profile||!saved.countries.includes(target))throw Error();
+    if(saved.country!==target){
+     const result=await apply(profile,'start',target,String(saved.interval),'');
+     if(result.error)throw Error();
+    }
+    const current=await state();
+    if(current.error)throw Error();
+    switching=false;
+    update(current,false);
+   }catch(e){
+    switching=false;
+    update(last,false);
+    ui.addNotification(null,E('p',{},'Не удалось подтвердить переключение. Проверьте статус VPN.'));
+   }
+  };
+  profiles.onchange=function(){name.value=profiles.value;url.value='';update(last,false)};
+  url.oninput=function(){update(last,false)};
+  name.oninput=interval.oninput=controls;
+  function button(label,action){
+   return E('button',{type:'button',style:'font-size:13px;padding:4px 10px;min-height:30px;line-height:1.4',class:'btn cbi-button '+(action==='start'?'cbi-button-apply':''),click:ui.createHandlerFn(this,function(){
+    if(action==='delete'&&!confirm('Удалить подписку «'+profiles.value+'»?'))return;
+    if(action==='save'&&last.enabled&&!confirm('Сохранить настройки и выключить VPN?'))return;
+    more.open=false;
+    return apply(action==='delete'?profiles.value:name.value,action,nodes.value,String(interval.value),url.value).then(function(r){
+     if(r.error)return ui.addNotification(null,E('p',{},'Проверьте настройки и доступность панели. Для обновления запустите VPN.'));
+     return state().then(function(s){update(s,['start','save','delete'].includes(action))});
+    });
+   })},label)
+  }
+  const info=E('span',{'aria-live':'polite'});
+  const test=E('button',{type:'button',class:'btn cbi-button cbi-button-action',click:ui.createHandlerFn(this,function(){
+   return apply(profiles.value,'probe','','','').then(function(r){
+    if(r.error)return ui.addNotification(null,E('p',{},'Не удалось начать проверку.'));
+    return state().then(function(s){update(s,false)});
+   });
+  })},'Проверить все серверы');
+  const automatic=E('input',{type:'checkbox'}),health=E('div',{'aria-live':'polite'});
+  automatic.onchange=async function(){
+   automatic.disabled=true;
+   try{
+    const r=await apply('',automatic.checked?'auto_on':'auto_off','','','');
+    if(r.error)throw Error();
+    update(await state(),false);
+   }catch(e){
+    automatic.checked=!!last.auto;
+    ui.addNotification(null,E('p',{},'Не удалось изменить авторезерв.'));
+   }finally{automatic.disabled=false}
+  };
+  const restart=button('Перезапустить VPN','restart');
+  const start=button('Включить VPN','start'),stop=button('Выключить VPN','stop'),
+   refresh=button('Обновить списки и подписку','refresh'),save=button('Сохранить без запуска','save'),
+   remove=button('Удалить подписку','delete');
+  remove.style.color='#bd3939';
+  const group='display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+  const more=E('details',{style:'margin:0'},[
+   E('summary',{style:'cursor:pointer;padding:5px 8px;font-size:13px'},'Ещё'),
+   E('div',{style:group+';margin:6px 0'},[restart,save,remove])]);
+  const editSites=E('textarea',{rows:4,spellcheck:'false',autocapitalize:'none',autocomplete:'off',
+   'aria-label':'Мои сайты без VPN',placeholder:'example.org\nмагазин.рф',style:'width:100%;max-width:42em;resize:vertical;line-height:1.55'});
+  const siteNote=E('span',{'aria-live':'polite'});
+  let siteDirty=false,siteBusy=false,siteError='';
+  const saveSites=E('button',{type:'button',class:'btn cbi-button cbi-button-apply',click:async function(){
+   if(siteBusy||!siteDirty)return;
+   if(!editSites.value.trim()&&(last.sites||[]).length&&!confirm('Очистить личный список? Встроенные правила останутся.'))return;
+   siteBusy=true;siteError='';showSites(last);
+   try{
+    const result=await writeSites('sites',editSites.value);
+    if(result.error){
+     siteError=/^[0-9]+$/.test(result.error)?'Проверьте домен в строке '+result.error:
+      result.error==='size'?'Максимум 200 сайтов и 12 000 символов.':'Сохранить не удалось.';
+    }else{
+     last.sites=result.sites;
+     last.sites_status=last.enabled?'pending':'off';
+     siteDirty=false;
+     update(await state(),false);
+    }
+   }catch(e){siteError='Проверьте соединение с роутером.'}
+   finally{siteBusy=false;showSites(last)}
+  }},'Сохранить сайты');
+  function showSites(s){
+   if(!s)return;
+   const names=s.sites||[];
+   if(!siteDirty&&!siteBusy&&editSites.value!==names.join('\n'))editSites.value=names.join('\n');
+   editSites.disabled=siteBusy;
+   saveSites.disabled=siteBusy||!siteDirty;
+   siteNote.textContent=siteBusy?'Сохранение…':siteError||(siteDirty?'Есть несохранённые изменения':
+    ({pending:'Сохранено, ожидается применение…',error:'Ошибка применения. Повтор через 15 секунд.',off:'Сохранено. Применится при запуске VPN.'}[s.sites_status]||'В личном списке · '+names.length));
+  }
+  editSites.oninput=function(){
+   siteDirty=editSites.value!==(last.sites||[]).join('\n');
+   siteError='';showSites(last);
+  };
+  const siteSection=E('div',{class:'cbi-section',style:'margin-top:20px'},[
+   E('h3',{},'Мои сайты без VPN'),
+   E('p',{},'Введите домены или ссылки по одному на строку. Сайт и его поддомены будут открываться напрямую во всех подписках. Чтобы убрать сайт, удалите строку и сохраните список.'),
+   editSites,E('div',{style:group+';margin-top:8px'},[saveSites,siteNote]),
+   E('p',{class:'cbi-value-description'},'Изменения действуют для новых соединений. Встроенные правила, включая Ozon, сохраняются отдельно.')]);
+  update(data,true);
+  poll.add(function(){return state().then(function(s){update(s,false)})},4);
+  return E('div',{},[E('h2',{},'Kolynchek VPN'),status,ipBlock,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
+   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Авторезерв',E('div',{},[E('label',{},[automatic,' Автоматически переключать сервер при сбое']),health,E('div',{class:'cbi-value-description'},'После трёх неудачных проверок роутер ищет рабочий сервер в текущей подписке. Обратно автоматически не переключается.')])),row('Обновление, ч (0 — вручную)',interval)]),
+   E('div',{style:group},[start,stop,refresh,more]),
+   E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.'),siteSection])
+ }
+});
+BERYL_FILE
+if [ "$lan" != br-lan ]; then
+ for item in root/usr/libexec/beryl-fw root/usr/libexec/beryl.html luci/www/luci-static/resources/view/beryl.js; do
+  sed -i "s/br-lan/$lan/g" "$W/$item"
+ done
+fi
+python3 -B "$W/apk-builder.py" "$W"
+apk --allow-untrusted verify "$W"/*.apk
+if [ "$mode" = --build-only ]; then
+ echo "Packages in $W"
+ trap - EXIT
+ exit 0
+fi
+apk --no-network --allow-untrusted add --simulate "$W"/*.apk
+restart=0
+if [ -x /etc/init.d/beryl ] && pidof xray >/dev/null; then restart=1; fi
+apk --no-network --allow-untrusted add "$W"/*.apk
+if [ "$restart" = 1 ] || [ -s /var/run/beryl.pid ]; then /etc/init.d/beryl stop || :; fi
+mkdir -p /etc/beryl
+chmod 700 /etc/beryl
+ip=$(uci get network.lan.ipaddr | cut -d/ -f1)
+if [ ! -s /etc/beryl/password ]; then openssl rand -hex 14 > /etc/beryl/password; fi
+if [ ! -s /etc/beryl/key ] || ! openssl x509 -in /etc/beryl/cert -noout -checkip "$ip" 2>/dev/null | grep -q 'does match'; then
+ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 -subj /CN=BerylVPN -addext "subjectAltName=IP:$ip" -keyout /etc/beryl/key -out /etc/beryl/cert
+fi
+if [ "$(uci -q get luci.main.ubuspath)" = /ubus/ ] && [ "$(curl -s -w '%{http_code}' -o /dev/null "http://$ip/ubus/" -d '{}')" = 302 ] && [ "$(curl -s -w '%{http_code}' -o /dev/null "http://$ip/cgi-bin/luci/admin/ubus" -d '{}')" = 200 ]; then
+ uci set luci.main.ubuspath=/cgi-bin/luci/admin/ubus
+ uci commit luci
+fi
+for cache in /tmp/luci-indexcache.*; do [ ! -f "$cache" ] || rm "$cache"; done
+/etc/init.d/beryl disable
+/etc/init.d/beryl enable
 test -L /etc/rc.d/S99beryl
-test ! -L /etc/rc.d/S21beryl
+/etc/init.d/beryl start
+/etc/init.d/rpcd enable
+if pidof rpcd >/dev/null; then /etc/init.d/rpcd reload; else /etc/init.d/rpcd start; fi
+n=0
+until ubus call beryl state 2>/dev/null | grep -q '"enabled"'; do
+ n=$((n+1))
+ [ "$n" -lt 25 ] || die 'Пакеты установлены, но служба не ответила. Проверьте logread.'
+ sleep 1
+done
 apk info -e beryl-vpn luci-app-beryl
-ubus call beryl state | grep -E '"enabled"|"message"'
-echo "Network → Kolynchek VPN"
-echo "https://$(uci get network.lan.ipaddr):8443/cgi-bin/luci/admin/network/beryl"
-VERIFY
+echo 'Kolynchek VPN установлен. Автозапуск S99 включён.'
+port=$(uci -q get uhttpd.main.listen_https | awk '{print $1}' | sed 's/.*://')
+case "$port" in ''|*[!0-9]*) port=443 ;; esac
+echo "https://$ip:$port/cgi-bin/luci/admin/network/beryl"
+KOLYNCHEK_EMBEDDED_ROUTER_SH
+(cd "$tmp" && printf '%s  router.sh\n' "$sha" | shasum -a 256 -c -) || die 'Файл повреждён. Скачайте его заново.'
+mkdir -p "$HOME/.ssh"
+echo "Kolynchek VPN · подключение к $ip"
+if [ -n "$force" ]; then echo 'Принудительный режим. Совместимость с этой моделью не гарантируется.'; fi
+# Use one SSH session, preserve the exit code and stream progress to Terminal.
+mkfifo "$tmp/progress"
+tee "$tmp/output" < "$tmp/progress" &
+logger_pid=$!
+rc=0
+ssh -T -o ConnectTimeout=12 -o ServerAliveInterval=20 -o StrictHostKeyChecking=ask \
+ -o HostKeyAlias="beryl-second-$ip" -o "UserKnownHostsFile=$HOME/.ssh/known_hosts_beryl_second" \
+ "root@$ip" "set -e; f=\$(mktemp); trap 'rm -f \"\$f\"' EXIT; cat >\"\$f\"; sh \"\$f\" $mode $force" \
+ < "$tmp/router.sh" > "$tmp/progress" || rc=$?
+wait "$logger_pid"
+[ "$rc" = 0 ] || die 'Операция не завершена. Проверьте сообщения выше.' 
+[ "$mode" != --check ] || exit 0
+port=$(sed -n 's|^https://[0-9.]*:\([0-9][0-9]*\)/cgi-bin/luci/admin/network/beryl$|\1|p' "$tmp/output" | tail -1)
+[ -n "$port" ] || die 'Не удалось определить порт LuCI.'
+url="https://$ip:$port/cgi-bin/luci/admin/network/beryl"
+echo "Открываю $url"
+open "$url" || echo "Откройте ссылку вручную: $url"

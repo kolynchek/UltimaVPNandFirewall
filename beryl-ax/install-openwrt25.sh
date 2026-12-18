@@ -1,17 +1,60 @@
 #!/bin/sh
-# Beryl AX / OpenWrt 25.12 / apk
+# Kolynchek VPN | OpenWrt with apk
 set -eu
-[ "$(id -u)" = 0 ]
-grep -q 'mt3000' /tmp/sysinfo/board_name
-grep -q "DISTRIB_RELEASE='25.12." /etc/openwrt_release
-mode=${1:-install}
-case "$mode" in
- install) apk update
-   apk add python3 xray-core curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file ;;
- --build-only) command -v python3 >/dev/null ;;
- *) exit 2 ;;
-esac
 umask 077
+die() { echo "$*" >&2; exit 1; }
+mode=install
+force=0
+for arg in "$@"; do
+ case "$arg" in
+  --force) force=1 ;;
+  --check|--build-only) mode=$arg ;;
+  install) : ;;
+  -h|--help) echo 'sh install-openwrt25.sh [--check | --build-only] [--force]'; exit 0 ;;
+  *) die "Неизвестный параметр $arg" ;;
+ esac
+done
+[ "$(id -u)" = 0 ] || die 'Войдите на роутер как root.'
+[ -r /etc/openwrt_release ] || die 'Для установки требуется OpenWrt.'
+board=$(cat /tmp/sysinfo/board_name 2>/dev/null || echo unknown)
+release=$(sed -n "s/^DISTRIB_RELEASE=//p" /etc/openwrt_release | tr -d "\042\047")
+echo "Устройство $board, OpenWrt $release"
+compat() {
+ if [ "$force" = 1 ]; then echo "Внимание: $1. Продолжаю с --force." >&2
+ else die "$1. Для принудительной установки добавьте --force."; fi
+}
+case "$board" in glinet,mt3000-snand|glinet,gl-mt3000|glinet,mt3000) ;; *) compat 'Модель не проверена на совместимость' ;; esac
+case "$release" in 25.12.*) ;; *) compat 'Версия вне проверенной ветки OpenWrt 25.12' ;; esac
+command -v apk >/dev/null || die 'Требуется пакетный менеджер apk. Установка через opkg не поддерживается.'
+lan=br-lan
+if [ "$mode" != --build-only ]; then
+ for cmd in uci ubus jsonfilter ip netstat; do command -v "$cmd" >/dev/null || die "Нет команды $cmd"; done
+ lan=$(ubus call network.interface.lan status | jsonfilter -e '@.l3_device') || die 'Не удалось определить интерфейс LAN.'
+ case "$lan" in ''|lo|*[!a-zA-Z0-9._-]*) die 'Нет подходящего интерфейса LAN.' ;; esac
+ [ -d "/sys/class/net/$lan" ] || die 'Интерфейс LAN не найден.'
+ [ "$lan" = br-lan ] || compat "Вместо br-lan используется $lan"
+ ip=$(uci -q get network.lan.ipaddr | cut -d/ -f1)
+ case "$ip" in ''|*[!0-9.]*) die 'Нужен IPv4-адрес network.lan.ipaddr.' ;; esac
+ ip -4 addr show dev "$lan" | grep -Fq "inet $ip/" || die 'Адрес LAN не совпадает с активным.'
+ ip -4 route show default | grep -q '^default' || die 'Сначала подключите роутер к интернету.'
+ if [ ! -x /etc/init.d/beryl ]; then
+  if ip -4 rule show | grep -Eq '^700:|lookup 12345([[:space:]]|$)'; then die 'Занято правило 700 или таблица 12345.'; fi
+  if netstat -ln | grep -Eq ':(9443|10085|10809|12345)[[:space:]]'; then die 'Занят один из портов 9443, 10085, 10809, 12345.'; fi
+ fi
+ echo "LAN $lan ($ip). Проверка пройдена."
+ [ "$mode" != --check ] || exit 0
+ deps='python3 xray-core curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ missing=''
+ for dep in $deps; do
+  apk info -e "$dep" >/dev/null 2>&1 || missing="$missing $dep"
+ done
+ if [ -n "$missing" ]; then
+  echo "Установка зависимостей:$missing"
+  apk update
+  apk add $missing
+ fi
+fi
+command -v python3 >/dev/null || die 'Не найден Python 3.'
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/."
@@ -1340,6 +1383,11 @@ return view.extend({
  }
 });
 BERYL_FILE
+if [ "$lan" != br-lan ]; then
+ for item in root/usr/libexec/beryl-fw root/usr/libexec/beryl.html luci/www/luci-static/resources/view/beryl.js; do
+  sed -i "s/br-lan/$lan/g" "$W/$item"
+ done
+fi
 python3 -B "$W/apk-builder.py" "$W"
 apk --allow-untrusted verify "$W"/*.apk
 if [ "$mode" = --build-only ]; then
@@ -1348,8 +1396,10 @@ if [ "$mode" = --build-only ]; then
  exit 0
 fi
 apk --no-network --allow-untrusted add --simulate "$W"/*.apk
-if [ -x /etc/init.d/beryl ]; then /etc/init.d/beryl stop || :; fi
+restart=0
+if [ -x /etc/init.d/beryl ] && pidof xray >/dev/null; then restart=1; fi
 apk --no-network --allow-untrusted add "$W"/*.apk
+if [ "$restart" = 1 ] || [ -s /var/run/beryl.pid ]; then /etc/init.d/beryl stop || :; fi
 mkdir -p /etc/beryl
 chmod 700 /etc/beryl
 ip=$(uci get network.lan.ipaddr | cut -d/ -f1)
@@ -1368,6 +1418,14 @@ test -L /etc/rc.d/S99beryl
 /etc/init.d/beryl start
 /etc/init.d/rpcd enable
 if pidof rpcd >/dev/null; then /etc/init.d/rpcd reload; else /etc/init.d/rpcd start; fi
-for n in 1 2 3 4 5; do sleep 1; ubus call beryl state >/dev/null 2>&1 && break; done
-ubus call beryl state >/dev/null
-echo "https://$ip/cgi-bin/luci/admin/network/beryl"
+n=0
+until ubus call beryl state 2>/dev/null | grep -q '"enabled"'; do
+ n=$((n+1))
+ [ "$n" -lt 25 ] || die 'Пакеты установлены, но служба не ответила. Проверьте logread.'
+ sleep 1
+done
+apk info -e beryl-vpn luci-app-beryl
+echo 'Kolynchek VPN установлен. Автозапуск S99 включён.'
+port=$(uci -q get uhttpd.main.listen_https | awk '{print $1}' | sed 's/.*://')
+case "$port" in ''|*[!0-9]*) port=443 ;; esac
+echo "https://$ip:$port/cgi-bin/luci/admin/network/beryl"
