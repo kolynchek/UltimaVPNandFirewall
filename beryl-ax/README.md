@@ -1,3 +1,14 @@
+## GL-MT3000 с OpenWrt 25.12.6
+
+Для GL.iNet 4.11.2-op25 используйте [единый установщик клиента и LuCI](install-openwrt25.sh). Из терминала Mac выполните
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-openwrt25.sh -o install-openwrt25.sh
+ssh root@192.168.8.1 'sh -s' < install-openwrt25.sh
+```
+
+Скрипт загружает зависимости через apk, собирает два неподписанных APK и ставит их локально с --no-network --allow-untrusted. Повторный запуск перезапускает службу. В LuCI откройте Network → Beryl VPN, задайте название и ссылку. Автозапуск S99. Проверены установка, RPC, загрузка списков и тест конфигурации Xray. Проверка маршрутизации с подпиской после перезагрузки ещё нужна. Далее описана установка для OpenWrt 24.10.
+
 # Beryl VPN для GL-MT3000
 
 Самостоятельный клиент для OpenWrt 24.10.4 с opkg, firewall4 и LAN на br-lan. Сервер mserv и прежний ultima-gateway не нужны. Установка запускает только HTTPS-панель. Скрипт не меняет учётную запись root.
