@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=fb0137c55c6948c1f6c83f6a32b6b4c4ef38b6034e0f69e41ecdeef27422c094
+sha=3ccb76f4518a78ddd0800ca956f0de4f92de85b17ed0ddb764558eee29ff27bf
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.11.0-r1
+pkgver = 1.12.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.11.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.12.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -994,6 +994,146 @@ def merge(rules,names):
             return
     raise ValueError('Missing service rule')
 BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
+"""Authenticated LuCI updates. Only signed releases from the project feed."""
+import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
+from pathlib import Path
+
+VERSION='1.12.1-r1'
+FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
+ROOT=Path('/etc/kolynchek-update')
+RAM=Path('/tmp/kolynchek-update')
+KEY=Path('/usr/libexec/kolynchek-release.pub')
+CONF=Path('/etc/beryl')
+os.umask(0o077)
+
+def write(path,data):
+    temp=path.with_suffix('.new')
+    temp.write_bytes(data)
+    temp.replace(path)
+
+def read(path):
+    try: return json.loads(path.read_bytes())
+    except (OSError,ValueError): return {}
+
+def version(v):
+    if not re.fullmatch(r'\d+\.\d+\.\d+-r\d+',v): raise ValueError()
+    return tuple(map(int,re.findall(r'\d+',v)))
+
+def run(*cmd,timeout=25):
+    return sp.run(cmd,check=True,capture_output=True,timeout=timeout).stdout
+
+def verify(data):
+    v=data['version']
+    version(v)
+    payload=base64.b64decode(data['installer'],validate=True)
+    message=(v+' '+hashlib.sha256(payload).hexdigest()).encode()
+    with tempfile.TemporaryDirectory(dir=RAM) as folder:
+        d=Path(folder)
+        (d/'message').write_bytes(message)
+        (d/'sig').write_bytes(base64.b64decode(data['signature'],validate=True))
+        run('openssl','pkeyutl','-verify','-pubin','-inkey',KEY,'-rawin','-in',d/'message','-sigfile',d/'sig')
+    return payload
+
+def local(data):
+    payload=base64.b64decode(data['installer'],validate=True)
+    if hashlib.sha256(payload).hexdigest()!=data['sha256']: raise ValueError()
+    return payload
+
+def lock():
+    RAM.mkdir(mode=0o700,exist_ok=True)
+    f=(RAM/'lock').open('a')
+    try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+def status():
+    f=lock()
+    busy=f is None
+    if f: f.close()
+    info=read(RAM/'status')
+    latest=read(RAM/'release').get('version','')
+    previous=read(ROOT/'previous').get('version','')
+    return dict(version=VERSION,busy=busy,latest=latest,previous=previous,
+                newer=bool(latest and version(latest)>version(VERSION)),
+                message=info.get('message',''))
+
+def note(text):
+    write(RAM/'status',json.dumps(dict(message=text)).encode())
+
+def start(action):
+    if action not in ('check','install','rollback'): raise ValueError()
+    f=lock()
+    if not f: raise RuntimeError()
+    with f:
+        note('Проверяем GitHub…' if action=='check' else 'Подготовка установки…')
+        sp.Popen([sys.executable,'-B',__file__,action],pass_fds=(f.fileno(),),
+            stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True)
+
+def install(script,v,enabled):
+    write(RAM/'install.sh',script)
+    run('sh',RAM/'install.sh','--force',timeout=300)
+    for _ in range(45):
+        try:
+            state=json.loads(run('ubus','call','beryl','state',timeout=7))
+            if (state['update']['version']==v and state['enabled']==enabled
+                and (not enabled or state['message'].startswith('Работает · '))):
+                return
+        except Exception: pass
+        time.sleep(1)
+    raise RuntimeError()
+
+def main(action):
+    if action=='check':
+        raw=run('curl','-q','-fsS','--max-time','35','--max-filesize','1000000',FEED,timeout=40)
+        data=json.loads(raw)
+        verify(data)
+        write(RAM/'release',raw)
+        note('Обновление доступно' if version(data['version'])>version(VERSION) else 'Установлена актуальная версия')
+        return
+    target=read(RAM/'release' if action=='install' else ROOT/'previous')
+    script=verify(target) if action=='install' else local(target)
+    if action=='install' and version(target['version'])<=version(VERSION): raise ValueError()
+    current=read(ROOT/'current')
+    old=local(current)
+    if current['version']!=VERSION: raise ValueError()
+    backup=ROOT/'backup'
+    stage=ROOT/'staging'
+    shutil.rmtree(stage,ignore_errors=True)
+    shutil.copytree(CONF,stage)
+    enabled=read(stage/'settings').get('enabled',False)
+    shutil.rmtree(backup,ignore_errors=True)
+    stage.rename(backup)
+    note('Установка '+target['version']+'…')
+    try:
+        install(script,target['version'],enabled)
+    except Exception:
+        note('Восстановление прежней версии…')
+        try:
+            for src in backup.iterdir():
+                if src.is_file(): write(CONF/src.name,src.read_bytes())
+            install(old,VERSION,enabled)
+            write(ROOT/'current',json.dumps(current).encode())
+            note('Установка не удалась. Прежняя версия восстановлена.')
+        except Exception: note('Ошибка восстановления. Проверьте службу через SSH.')
+        return
+    write(ROOT/'previous',json.dumps(current).encode())
+
+    note('Установлена '+target['version']+'. Обновите страницу LuCI.')
+
+if __name__=='__main__':
+    try: main(sys.argv[1])
+    except Exception: note('Ошибка проверки GitHub, подписи или резервной копии. Установка отменена.')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/kolynchek-release.pub" <<'BERYL_FILE'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAR7JIO3iHPsO/SGTdhTDbIJWL5wUf9e7/HV0UPOuwurg=
+-----END PUBLIC KEY-----
+BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_ip.py" <<'BERYL_FILE'
 """Public IPv4 lookups requested by LuCI. Cache in RAM per active tunnel."""
@@ -1166,7 +1306,7 @@ import subprocess,ssl,http.client,base64
 try:
  sys.path.insert(0,'/usr/libexec')
  sys.dont_write_bytecode=True
- import beryl_probe,beryl_sites
+ import beryl_probe,beryl_sites,beryl_update
  ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
  ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
  conn=http.client.HTTPSConnection(ip,9443,timeout=12,context=ctx)
@@ -1176,6 +1316,10 @@ try:
   conn.request('GET','/state',headers=headers)
  else:
   args=json.load(sys.stdin)
+  if args.get('action') in ('upgrade_check','upgrade_install','upgrade_rollback'):
+   beryl_update.start(args['action'].split('_')[1])
+   print('{}')
+   sys.exit()
   if args.get('action')=='sites':
    try: print(json.dumps({'sites':beryl_sites.store(args.get('sites'))}))
    except ValueError as exc: print(json.dumps({'error':str(exc)}))
@@ -1188,6 +1332,7 @@ try:
  r=conn.getresponse()
  data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
  if sys.argv[2]=='state':
+  data['update']=beryl_update.status()
   data['sites']=beryl_sites.load()
   try: applied=beryl_probe.b.read('sites-state')
   except (OSError,ValueError): applied={}
@@ -1247,7 +1392,7 @@ return view.extend({
     (s.profiles||[]).forEach(function(n){profiles.add(new Option(n,n))});
     profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
    }
-   last=s;showSites(s);
+   last=s;showSites(s);showUpdate(s.update);
    automatic.checked=!!s.auto;
    health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
     [s.health,s.event].filter(Boolean).join(' · ');
@@ -1402,12 +1547,37 @@ return view.extend({
    E('p',{},'Введите домены или ссылки по одному на строку. Сайт и его поддомены будут открываться напрямую во всех подписках. Чтобы убрать сайт, удалите строку и сохраните список.'),
    editSites,E('div',{style:group+';margin-top:8px'},[saveSites,siteNote]),
    E('p',{class:'cbi-value-description'},'Изменения действуют для новых соединений. Встроенные правила, включая Ozon, сохраняются отдельно.')]);
+  const versions=E('p'),updateInfo=E('div',{'aria-live':'polite'});
+  function upgradeButton(label,action){
+   return E('button',{type:'button',class:'btn cbi-button',click:async function(){
+    if(action!=='check'&&!confirm(label+'? VPN кратковременно прервётся.'))return;
+    updateInfo.textContent='Подождите…';
+    try{
+     const result=await apply('','upgrade_'+action,'','','');
+     if(result.error)throw Error();
+     update(await state(),false);
+    }catch(e){updateInfo.textContent='Проверяем связь с роутером…'}
+   }},label);
+  }
+  const check=upgradeButton('Проверить обновления','check');
+  const upgrade=upgradeButton('Обновить','install');
+  const rollback=upgradeButton('Откатить версию','rollback');
+  function showUpdate(u){
+   if(!u)return;
+   versions.textContent='Установлена '+u.version+(u.latest?' · GitHub '+u.latest:'')+(u.previous?' · Резерв '+u.previous:'');
+   updateInfo.textContent=u.message||'Проверка по кнопке. Перед установкой роутер сохранит настройки и проверит подпись.';
+   upgrade.style.display=u.newer?'':'none';
+   rollback.style.display=u.previous?'':'none';
+   for(const btn of [check,upgrade,rollback])btn.disabled=u.busy;
+  }
+  const updates=E('div',{class:'cbi-section'},[E('h3',{},'Обновление Kolynchek VPN'),versions,
+   E('div',{style:group},[check,upgrade,rollback]),updateInfo]);
   update(data,true);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
   return E('div',{},[E('h2',{},'Kolynchek VPN'),status,ipBlock,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
    E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Авторезерв',E('div',{},[E('label',{},[automatic,' Автоматически переключать сервер при сбое']),health,E('div',{class:'cbi-value-description'},'После трёх неудачных проверок роутер ищет рабочий сервер в текущей подписке. Обратно автоматически не переключается.')])),row('Обновление, ч (0 — вручную)',interval)]),
    E('div',{style:group},[start,stop,refresh,more]),
-   E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.'),siteSection])
+   E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.'),siteSection,updates])
  }
 });
 BERYL_FILE
@@ -1453,6 +1623,17 @@ until ubus call beryl state 2>/dev/null | grep -q '"enabled"'; do
  sleep 1
 done
 apk info -e beryl-vpn luci-app-beryl
+if [ -f "$0" ]; then
+ python3 -B - "$0" <<'RECORD'
+import base64,hashlib,json,sys
+from pathlib import Path
+sys.path.insert(0,'/usr/libexec')
+from beryl_update import VERSION,ROOT,write
+payload=Path(sys.argv[1]).read_bytes()
+ROOT.mkdir(mode=0o700,exist_ok=True)
+write(ROOT/'current',json.dumps(dict(version=VERSION,installer=base64.b64encode(payload).decode(),sha256=hashlib.sha256(payload).hexdigest())).encode())
+RECORD
+fi
 echo 'Kolynchek VPN установлен. Автозапуск S99 включён.'
 port=$(uci -q get uhttpd.main.listen_https | awk '{print $1}' | sed 's/.*://')
 case "$port" in ''|*[!0-9]*) port=443 ;; esac
