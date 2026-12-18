@@ -81,7 +81,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.14.1-r1
+pkgver = 1.14.2-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -95,7 +95,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.14.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.14.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -974,7 +974,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.14.1-r1'
+VERSION='1.14.2-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1161,11 +1161,16 @@ def command(*args):
     return sp.run(args,capture_output=True,timeout=9,check=True,text=True).stdout
 
 def https(url,tunnel=False):
-    route=['--noproxy','','--proxy','socks5h://127.0.0.1:10809'] if tunnel else ['--noproxy','*']
+    host=urlsplit(url).hostname
+    yt=tunnel and host in ('www.youtube.com','redirector.googlevideo.com')
+    route=(youtube_proxy if yt else proxy) if tunnel else ['--noproxy','*']
     raw=command('curl','-q','-4sS','--max-time','7',*route,'-o','/dev/null',
-                '-w','%{http_code} %{time_starttransfer}',url)
-    code,elapsed=raw.split()
-    return int(code),f'HTTP {code} · {round(float(elapsed)*1000)} мс'
+                '-w','%{http_code} %{time_starttransfer} %{time_namelookup} %{time_appconnect}',url)
+    code,first,dns_time,tls=raw.split()
+    msg=f'HTTP {code} · {round(float(first)*1000)} мс'
+    if yt:
+        msg+=f' · DNS Beryl {round(float(dns_time)*1000)} мс · до конца TLS {round(float(tls)*1000)} мс'
+    return int(code),msg
 
 def internet(tunnel):
     for url in ('https://www.google.com/generate_204','https://www.cloudflare.com/cdn-cgi/trace'):
@@ -1234,6 +1239,8 @@ def speed(up):
     total,rate=map(float,raw.stdout.split())
     return total==n,f'{rate*8/1e6:.2f} Мбит/с · {int(total/1000)} КБ'
 
+# Use Beryl DNS for YouTube, keeping the forced VPN listener and TLS hostname.
+youtube_proxy=['-4','-x','socks5://127.0.0.1:10809','--noproxy','']
 proxy=['-x','socks5h://127.0.0.1:10809','--noproxy','']
 def exits():
     def trace(args):
@@ -1246,11 +1253,11 @@ def exits():
 
 def youtube_stream():
     # Use only public, unencrypted media URLs advertised by the watch page.
-    page=command('curl','-q','-fsS','-m','8',*proxy,'--max-filesize','5000000','https://www.youtube.com/watch?v=M7lc1UVf-VE')
+    page=command('curl','-q','-fsS','-m','8',*youtube_proxy,'--max-filesize','5000000','https://www.youtube.com/watch?v=M7lc1UVf-VE')
     for raw in re.findall(r'"url":"(https://[a-z0-9.-]+\.googlevideo\.com/videoplayback[^"]{1,8192})"',page):
         url=json.loads('"'+raw+'"')
         if not re.fullmatch(r'https://[a-z0-9.-]+\.googlevideo\.com/videoplayback\?[!-~]+',url) or 'video' not in url: continue
-        result=command('curl','-q','-sS','-m','8',*proxy,'--max-filesize','131072','-r','0-65535','-o','/dev/null','-w','%{http_code} %{content_type} %{size_download}',url)
+        result=command('curl','-q','-sS','-m','8',*youtube_proxy,'--max-filesize','131072','-r','0-65535','-o','/dev/null','-w','%{http_code} %{content_type} %{size_download}',url)
         return result.startswith('206 video/') and result.endswith(' 65536'),result
     return None,'Нет открытого видеопотока на странице. Проверьте воспроизведение в приложении.'
 
@@ -2005,7 +2012,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.14.1-r1'
+logstep 'Начало установки 1.14.2-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites; do
