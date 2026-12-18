@@ -12,11 +12,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 base=$(cd "$(dirname "$0")" && pwd)
 file=install-openwrt25.sh
-sha=bcca0be66a4973700ee793861621ab18a2572086ccac661e6109e136880a21a2
+sha=263601444d1e38e83f38a5567e60851230a369f91313d7e4df86a90733d4fa3c
 if [ -f "$base/$file" ]; then
  cp "$base/$file" "$tmp/$file"
 else
- curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL "https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/3948d4f27d3fc527cf47ae95adcad2379cf4486d/beryl-ax/$file" -o "$tmp/$file"
+ curl --proto '=https' --proto-redir '=https' --retry 2 -fsSL "https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/cf0c0365bc82620fcf1d679bcd341c35a680a9a2/beryl-ax/$file" -o "$tmp/$file"
 fi
 (cd "$tmp" && printf '%s  %s\n' "$sha" "$file" | shasum -a 256 -c -) || die 'Не совпадает SHA-256 установщика.'
 mkdir -p "$HOME/.ssh"
@@ -56,6 +56,6 @@ test -L /etc/rc.d/S99beryl
 test ! -L /etc/rc.d/S21beryl
 apk info -e beryl-vpn luci-app-beryl
 ubus call beryl state | grep -E '"enabled"|"message"'
-echo "Network → Beryl VPN"
+echo "Network → Kolynchek VPN"
 echo "https://$(uci get network.lan.ipaddr):8443/cgi-bin/luci/admin/network/beryl"
 VERIFY
