@@ -38,7 +38,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.3.0-r1
+pkgver = 1.4.0-r1
 pkgdesc = Beryl VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.3.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.4.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -107,6 +107,8 @@ NFT
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl-panel.py" <<'BERYL_FILE'
+import hashlib
+from beryl_countries import options,resolve
 import os,ssl,json,hmac,time,subprocess,signal,base64,threading
 from pathlib import Path
 from http.server import HTTPServer,BaseHTTPRequestHandler
@@ -153,7 +155,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=='/':
             return self.respond(Path('/usr/libexec/beryl.html').read_bytes(),'text/html')
         state=dict(cfg,profiles=list(cfg['profiles']),names=[],message='Запуск…' if cfg['enabled'] else 'Выключено')
-        if (D/'status').exists(): state.update(json.loads((D/'status').read_text()))
+        if cfg['enabled'] and (D/'status').exists(): state.update(json.loads((D/'status').read_text()))
+        names=state.pop('names',[])
+        if not names and cfg['current'] and (D/'choices').exists():
+            stored=json.loads((D/'choices').read_text())
+            if stored['key']==hashlib.sha256(cfg['profiles'][cfg['current']].encode()).hexdigest():
+                names=stored['names']
+        if names:
+            state['countries']=list(options(names))
+            state['country']=state.get('country') or resolve(names,cfg['server'])
+        else:
+            state['country']='' if cfg['server'].isdecimal() else cfg['server']
+            state['countries']=[state['country']] if state['country'] else []
+        state.pop('server',None)
         if cfg['enabled'] and (not worker or worker.poll()!=None): state['message']='Процесс остановлен. Проверьте настройки'
         self.respond(json.dumps(state).encode())
     def do_POST(self):
@@ -170,6 +184,11 @@ class Handler(BaseHTTPRequestHandler):
                 Path('/tmp/beryl.refresh').touch()
                 return self.respond(b'{}')
             new=json.loads(json.dumps(cfg))
+            if action=='restart':
+                if not cfg['enabled'] or not cfg['current']: raise ValueError()
+                apply()
+                return self.respond(b'{}')
+            if action not in ('start','save','stop','delete'): raise ValueError()
             if action=='stop': new['enabled']=False
             elif action=='delete':
                 del new['profiles'][x['name']]
@@ -183,8 +202,11 @@ class Handler(BaseHTTPRequestHandler):
                     v=urlsplit(u)
                     if v.scheme!='https' or not v.hostname or v.username or not u.isascii() or min(map(ord,u))<33: raise ValueError()
                     new['profiles'][name]=u
-                if name not in new['profiles'] or not 1<=int(x['server'])<=100 or not 0<=int(x['interval'])<=720: raise ValueError()
-                new.update(current=name,server=str(int(x['server'])),interval=str(int(x['interval'])),enabled=action=='start')
+                if name not in new['profiles'] or not 0<=int(x['interval'])<=720: raise ValueError()
+                choice=x.get('country','')
+                if not isinstance(choice,str) or len(choice)>200: raise ValueError()
+                if not choice and not u and name==cfg['current']: choice=cfg['server']
+                new.update(current=name,server=choice,interval=str(int(x['interval'])),enabled=action=='start')
             (P/'new').write_text(json.dumps(new))
             (P/'new').replace(F)
             cfg=new
@@ -220,42 +242,50 @@ cat > "$W/root/usr/libexec/beryl.html" <<'BERYL_FILE'
 </style>
 <small>GL-MT3000　 /　 OPENWRT</small><h1>Beryl VPN</h1>
 <section><output id="status">Загрузка…</output><p>Белый список идёт напрямую. Остальной TCP и UDP из основной сети идёт через Xray. При активной фильтрации пересылка IPv6 заблокирована.</p>
-<button data-a="refresh">Обновить списки и подписку</button><button data-a="stop">Выключить VPN</button></section>
+<button data-a="refresh">Обновить списки и подписку</button><button id="restart" data-a="restart">Перезапустить VPN</button><button data-a="stop">Выключить VPN</button></section>
 <section><label>Подписка<select id="profiles"></select></label>
 <label>Название<input id="profile" maxlength="60" placeholder="Основная"></label>
 <label>Ссылка на подписку<input type="password" autocomplete="new-password" id="url" placeholder="https://…"></label>
 <p>Для сохранённой подписки оставьте ссылку пустой. Сохранение без запуска отключает VPN.</p>
-<label>Узлы активной подписки<select id="nodes"></select></label>
-<div><label>Номер сервера<input type="number" min="1" max="100" id="server"></label><label>Обновление, ч<input type="number" min="0" max="720" id="interval"></label></div>
+<label>Страна<select id="nodes"></select></label>
+<div><label>Обновление, ч<input type="number" min="0" max="720" id="interval"></label></div>
 <p>0 отключает обновление по расписанию. Первый запуск загрузит списки и подключит всю сеть br-lan.</p>
 <footer><button data-a="start">Сохранить и запустить</button><button data-a="save">Сохранить</button><button id="del" data-a="delete">Удалить</button></footer></section>
 <script>
 const $=id=>document.getElementById(id)
-async function load(init){
+let last;async function load(init){
  const s=await (await fetch('/state')).json()
  $('status').textContent=[s.time,s.message].join(' ')
  if(init){
  $('profiles').replaceChildren(new Option('＋ Новая подписка',''),...s.profiles.map(n=>new Option(n,n)))
  $('profiles').value=$('profile').value=s.current
  $('url').value=''
- for(const k of ['server','interval']) $(k).value=s[k]
+ $('interval').value=s.interval
  }
+ last=s
+ $('restart').disabled=!s.enabled
+ countries(init)
+}
+function countries(init){
  const nodes=$('nodes')
- if(nodes.dataset.list!==JSON.stringify(s.names)){
- nodes.dataset.list=JSON.stringify(s.names)
- nodes.replaceChildren(new Option('Выберите сервер',''),...s.names.map((n,i)=>new Option((i+1)+' · '+n,i+1)))
- nodes.value=s.server
+ const a=$('profiles').value===last.current&&!$('url').value?last.countries:[]
+ if(init||nodes.dataset.list!==JSON.stringify(a)){
+ nodes.dataset.list=JSON.stringify(a)
+ nodes.replaceChildren(...a.map(n=>new Option(n,n)))
+ if(!a.length)nodes.add(new Option('Автовыбор при первом запуске',''))
+ nodes.disabled=!a.length
+ if(a.includes(last.country))nodes.value=last.country
  }
 }
-$('profiles').onchange=()=>{$('profile').value=$('profiles').value;$('url').value='';$('server').value=1}
-$('nodes').onchange=()=>{$('server').value=$('nodes').value||1}
+$('profiles').onchange=()=>{$('profile').value=$('profiles').value;$('url').value='';countries(true)}
+$('url').oninput=()=>countries(true)
 for(const b of document.querySelectorAll('button')) b.onclick=async()=>{
  const action=b.dataset.a
  if(action==='delete'&&!confirm('Удалить подписку?'))return
  b.disabled=true
  try{
- const r=await fetch('/',{method:'POST',headers:{'X-Beryl':'1'},body:JSON.stringify({action,name:$('profile').value,url:$('url').value,server:$('server').value,interval:$('interval').value})})
- if(!r.ok) return alert('Проверьте название, HTTPS-ссылку, номер и интервал. Для обновления запустите VPN.')
+ const r=await fetch('/',{method:'POST',headers:{'X-Beryl':'1'},body:JSON.stringify({action,name:$('profile').value,url:$('url').value,country:$('nodes').value,interval:$('interval').value})})
+ if(!r.ok) return alert('Проверьте название, HTTPS-ссылку, страну и интервал. Для обновления запустите VPN.')
  await load(action!=='refresh')
  }finally{b.disabled=false}
 }
@@ -264,6 +294,7 @@ load(true);setInterval(()=>load(false),5000)
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl.py" <<'BERYL_FILE'
+from beryl_countries import options,resolve
 import base64, ipaddress, json, os, re, subprocess, sys, tempfile, uuid
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote_plus
@@ -386,7 +417,9 @@ def setting(key):
     return cfg['profiles'][cfg['current']] if key=='url' else cfg[key]
 
 def status(message,names):
-    save('status',dict(time=time.strftime('%d.%m %H:%M'),message=message,names=names))
+    if names:
+        save('choices',{'key':hashlib.sha256(setting('url').encode()).hexdigest(),'names':names})
+    save('status',dict(time=time.strftime('%d.%m %H:%M'),message=message,names=names,country=message.split(' · ')[1] if message.startswith('Работает · ') else ''))
     (D/'status').chmod(0o600)
 
 cache=Path('/etc/beryl/last-good.gz')
@@ -469,11 +502,19 @@ def main():
     def run():
         return subprocess.Popen(['xray','run','-config',str(D/'active.json')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     summary=''
+    wanted=setting('server')
+    template=None
     try:
         if cache.exists():
             try:
                 key,oldnames,description,cached=json.loads(gzip.decompress(cache.read_bytes()))
+                template=cached
                 if key==identity():
+                    wanted=resolve(oldnames,wanted)
+                    if ' · ' in description and '№' not in description:
+                        wanted=description.split(' · ')[1]
+                    description=re.sub(r'№[0-9]+',lambda _:wanted,description)
+                    template=None
                     save('active.json',prepare(cached))
                     child=run()
                     for attempt in range(100):
@@ -499,25 +540,34 @@ def main():
                 phase='подписка'
                 try:
                     status(summary+' · обновление подписки' if child else 'Загрузка подписки',names)
-                    index=int(setting('server'))-1
                     current=read('active.json') if child else None
                     note=''
                     try:
                         entries=subscription(setting('url'))
                         names=[e['name'] for e in entries]
-                        phase='номер сервера'
+                        phase='страна недоступна'
+                        wanted=resolve(names,wanted)
+                        index=options(names).get(wanted,-1)
                         if not 0<=index<len(entries) or not entries[index]['proxy']:
                             raise ValueError()
                         selected=entries[index]
                     except Exception:
                         if not child: raise
                         selected={'proxy':current['outbounds'][0]}
-                        note=' · подписка недоступна, узел сохранён'
+                        note=' · '+phase+' — текущий узел сохранён'
                     phase='белый список'
-                    status(summary+' · фоновое обновление списков' if child else 'Загрузка списков',names)
-                    db=whitelist()
-                    cfg=prepare(config(db,selected))
-                    cfg['inbounds']=cfg['inbounds'][1:]
+                    status(summary+' · фоновое обновление списков' if child else 'Подключение · '+wanted,names)
+                    fast=not child and template is not None
+                    if fast:
+                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]))
+                        counts=description.split(' · ',2)[-1]
+                        db=None
+                    else:
+                        db=whitelist()
+                        cfg=prepare(config(db,selected))
+                        counts=f"{len(db['domains'])} доменов · {db['addresses']} IP"
+
+                    cfg['inbounds']=cfg['inbounds'][-1:]
                     cfg['inbounds'][0]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
                     save('next.json',cfg)
                     phase='проверка Xray'
@@ -541,12 +591,13 @@ def main():
                         result='обновлено'
                     phase='маршрутизация'
                     arm()
-                    summary=f"Работает · №{index+1} · {len(db['domains'])} доменов · {db['addresses']} IP"
+                    summary=f"Работает · {wanted} · {counts}"
                     phase='сохранение на следующий запуск'
                     persist(names,summary,cfg)
                     status(summary+' · '+result+note,names)
+                    template=None
                     del cfg,db,current
-                    due=time.monotonic()+interval if interval else float('inf')
+                    due=time.monotonic()+(60 if fast else interval) if interval else float('inf')
                 except Exception:
                     status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
                     due=time.monotonic()+60 if interval else float('inf')
@@ -558,11 +609,40 @@ def main():
 if __name__=='__main__':
     main()
 BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_countries.py" <<'BERYL_FILE'
+import re
+
+def country(name):
+    if name.startswith('Недоступен —'): return ''
+    name=' '.join(name.split())
+    flag=re.search('[🇦-🇿]{2}',name)
+    if flag:
+        code=flag.group()
+        known={'🇱🇻':'Латвия','🇸🇪':'Швеция','🇪🇪':'Эстония','🇳🇱':'Нидерланды',
+               '🇪🇺':'Европа','🇩🇪':'Германия','🇺🇸':'США'}
+        if code in known: return code+' '+known[code]
+    name=re.split(r'\s*(?:#\s*\d+|·|\|)',name,1)[0].strip()
+    return 'Автовыбор' if not name or re.fullmatch(r'Server \d+',name) else name
+
+def options(names):
+    result={}
+    for i,name in enumerate(names):
+        label=country(name)
+        if label: result.setdefault(label,i)
+    return result
+
+def resolve(names,choice):
+    choices=options(names)
+    if choice.isdecimal() and 0<int(choice)<=len(names):
+        return country(names[int(choice)-1])
+    return choice or next(iter(choices),'')
+BERYL_FILE
 mkdir -p "$W/luci/usr/libexec/rpcd"
 cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
 #!/usr/bin/python3
 import sys,json
-keys=['name','action','server','interval','url']
+keys=['name','action','country','interval','url']
 if sys.argv[1]=='list':
  print(json.dumps({'state':{},'apply':dict.fromkeys(keys,'')}))
  sys.exit()
@@ -599,13 +679,13 @@ cat > "$W/luci/www/luci-static/resources/view/beryl.js" <<'BERYL_FILE'
 'require poll';
 'require ui';
 var state=rpc.declare({nobatch:true,object:'beryl',method:'state'});
-var apply=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['name','action','server','interval','url']});
+var apply=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['name','action','country','interval','url']});
 return view.extend({
  handleSave:null,handleSaveApply:null,handleReset:null,
  load:function(){return state()},
  render:function(data){
   var profiles=E('select'), name=E('input',{placeholder:'Основная'}), url=E('input',{type:'password',autocomplete:'new-password',placeholder:'https://…'}),
-  server=E('input',{type:'number',min:1,max:100}), interval=E('input',{type:'number',min:0,max:720}), nodes=E('select'), status=E('p'), last;
+  interval=E('input',{type:'number',min:0,max:720}), nodes=E('select'), status=E('p'), last;
   function row(label,field){return E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},label),E('div',{class:'cbi-value-field'},[field])])}
   function update(s,init){
    status.textContent=s.error?'Панель Beryl недоступна':(s.time||'')+' '+s.message;
@@ -613,32 +693,39 @@ return view.extend({
    if(init){
     profiles.replaceChildren(new Option('Новая подписка',''));
     (s.profiles||[]).forEach(function(n){profiles.add(new Option(n,n))});
-    profiles.value=name.value=s.current||'';server.value=s.server;interval.value=s.interval;url.value='';
+    profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
    }
-   if(last!==JSON.stringify(s.names)){
-    last=JSON.stringify(s.names);
-    nodes.replaceChildren(new Option('Выберите узел',''));
-    (s.names||[]).forEach(function(n,i){nodes.add(new Option((i+1)+' · '+n,i+1))});
-    nodes.value=s.server;
+   last=s;
+   const available=profiles.value===s.current && !url.value ? (s.countries||[]) : [];
+   const key=JSON.stringify(available);
+   if(init||nodes.dataset.key!==key){
+    nodes.dataset.key=key;
+    nodes.replaceChildren();
+    if(!available.length) nodes.add(new Option('Автовыбор при первом запуске',''));
+    available.forEach(n=>nodes.add(new Option(n,n)));
+    nodes.disabled=!available.length;
+    if(available.includes(s.country))nodes.value=s.country;
    }
+   restart.disabled=!s.enabled;
   }
-  profiles.onchange=function(){name.value=profiles.value;url.value='';server.value=1};
-  nodes.onchange=function(){server.value=nodes.value||1};
+  profiles.onchange=function(){name.value=profiles.value;url.value='';update(last,false)};
+  url.oninput=function(){update(last,false)};
   function button(label,action){
    return E('button',{class:'btn cbi-button '+(action==='start'?'cbi-button-apply':''),click:ui.createHandlerFn(this,function(){
     if(action==='delete'&&!confirm('Удалить подписку?'))return;
-    return apply(name.value,action,String(server.value),String(interval.value),url.value).then(function(r){
+    return apply(name.value,action,nodes.value,String(interval.value),url.value).then(function(r){
      if(r.error)return ui.addNotification(null,E('p',{},'Проверьте настройки и доступность панели. Для обновления запустите VPN.'));
      return state().then(function(s){update(s,action!=='refresh')});
     });
    })},label)
   }
+  const restart=button('Перезапустить VPN','restart');
   update(data,true);
   poll.add(function(){return state().then(function(s){update(s,false)})},10);
   return E('div',{},[E('h2',{},'Beryl VPN'),status,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
-   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Узлы активной подписки',nodes),row('Номер сервера',server),row('Обновление, ч (0 — вручную)',interval)]),
-   E('p',{},'Для сохранённого профиля ссылку можно оставить пустой. Сохранение без запуска отключит VPN.'),
-   E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[button('Сохранить и запустить','start'),button('Сохранить без запуска','save'),button('Обновить списки и подписку','refresh'),button('Выключить VPN','stop'),button('Удалить','delete')])])
+   E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Страна',nodes),row('Обновление, ч (0 — вручную)',interval)]),
+   E('p',{},'Выберите страну и нажмите «Сохранить и запустить». Перезапуск использует сохранённый профиль. Сохранение без запуска отключит VPN.'),
+   E('div',{style:'display:flex;gap:8px;flex-wrap:wrap'},[button('Сохранить и запустить','start'),button('Сохранить без запуска','save'),button('Обновить списки и подписку','refresh'),restart,button('Выключить VPN','stop'),button('Удалить','delete')])])
  }
 });
 BERYL_FILE
