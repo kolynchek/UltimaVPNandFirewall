@@ -18,6 +18,12 @@
 
 Этапы установки доступны по SSH в /tmp/kolynchek-update/installer.log. Начиная со следующего обновления из 1.14.1, результат работы обновляющего процесса также записывается в /tmp/kolynchek-update/updater.log. Журналы очищаются при перезагрузке.
 
+## Локальный домен DHCP в 1.15.1
+
+На проверенной версии GL.iNet для GL-MT3000 установщик защищает домен DHCP от замены суффиксом MagicDNS при запуске Tailscale. Правило пересылки запросов для ts.net сохраняется. Если локальный домен уже заменён текущим суффиксом Tailscale, установщик восстанавливает сохранённое GL.iNet значение при доступном статусе Tailscale. Другие домены оставляет без изменений.
+
+Сценарий проверяет SHA-256 файла /usr/bin/gl_tailscale. Уже исправленный файл пропускается, неизвестные версии не перезаписываются. Перед изменением создаётся копия в /etc/kolynchek-update/lan-backup. Результат записывается в /tmp/kolynchek-update/installer.log. Обновление прошивки может вернуть штатный скрипт. После него проверьте домен командой `uci get dhcp.@dnsmasq[0].domain` и при необходимости повторно запустите установщик. Откат только пакета Kolynchek VPN не отменяет изменение системного скрипта.
+
 ## Tailscale в LuCI с версии 1.15.0
 
 В Network → Kolynchek VPN → Tailscale задайте имя роутера или оставьте поле пустым. Нажмите «Подключить Tailscale» и подтвердите запуск службы вместе с роутером. На GL.iNet используется установленный в прошивке Tailscale. Установка Kolynchek VPN сама по себе не подключает роутер к аккаунту.
@@ -113,7 +119,7 @@ f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.gith
 
 ### Установка непосредственно на OpenWrt
 
-Скопируйте [install-openwrt25.sh](install-openwrt25.sh) в /tmp и выполните `sh /tmp/install-openwrt25.sh` от root. Поддерживаются `--check`, `--force` и `--build-only`. Для проверки целостности используйте `sha256sum /tmp/install-openwrt25.sh`. SHA-256 этой версии — `cdad86eacfa0e05cb3797f66fb59d6e97b26df13970e01ddc8f6d9ecd9a6a7cf`. Старые install.sh и luci.sh предназначены для другой ветки.
+Скопируйте [install-openwrt25.sh](install-openwrt25.sh) в /tmp и выполните `sh /tmp/install-openwrt25.sh` от root. Поддерживаются `--check`, `--force` и `--build-only`. Для проверки целостности используйте `sha256sum /tmp/install-openwrt25.sh`. SHA-256 этой версии — `7390d664f167d65437ad6bdd3ed67b9a1f1aa2381da735f557ee25366575031d`. Старые install.sh и luci.sh предназначены для другой ветки.
 
 ### Обновление из LuCI
 

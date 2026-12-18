@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=cdad86eacfa0e05cb3797f66fb59d6e97b26df13970e01ddc8f6d9ecd9a6a7cf
+sha=7390d664f167d65437ad6bdd3ed67b9a1f1aa2381da735f557ee25366575031d
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.15.0-r1
+pkgver = 1.15.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.15.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.15.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -942,6 +942,86 @@ if __name__=='__main__':
     print(json.dumps(result))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_lan.py" <<'BERYL_FILE'
+"""Keep GL.iNet MagicDNS forwarding separate from the DHCP search domain."""
+import hashlib, json, os, re, shutil, subprocess as sp, tempfile
+from pathlib import Path
+
+STOCK='cea699370fbeda760256b6b46f8ebf1286029439405fe3912d2b9c0e0d65f6ab'
+PATCHED='f58f7fd8afd87cb1da30f40cb36dc7c53196b286d4cbffd0f5f3a5ea8b36d968'
+KEY='dhcp.@dnsmasq[0].domain'
+
+def get(key):
+    return sp.run(['uci','-q','get',key],capture_output=True,text=True,timeout=5).stdout.strip()
+
+def run(*a):
+    return sp.check_output(a,stderr=sp.DEVNULL,text=True,timeout=20).strip()
+
+def patch(s):
+    return s[:s.index('start_dns_poller()')]+'''# Keep the LAN DHCP domain independent of MagicDNS.
+modify_dns_resolv()
+{
+    local rule="server=/ts.net/100.100.100.100"
+    if [ "$1" = "1" ]; then
+        grep -Fqx "$rule" /etc/dnsmasq.conf && return 0
+        echo "$rule" >> /etc/dnsmasq.conf || return 1
+    else
+        grep -Fqx "$rule" /etc/dnsmasq.conf || return 0
+        sed -i '\\|^server=/ts\\.net/100\\.100\\.100\\.100$|d' /etc/dnsmasq.conf || return 1
+    fi
+    /etc/init.d/dnsmasq restart
+}
+
+'''+s[s.index('if [ "$action" = "restart" ];then'):]
+
+def install(root=Path('/')):
+    p=root/'usr/bin/gl_tailscale'
+    if not p.is_file(): return 'GL.iNet helper absent'
+    sha=hashlib.sha256(p.read_bytes()).hexdigest()
+    if sha not in (STOCK,PATCHED): return 'WARNING: unknown gl_tailscale; unchanged'
+    old=get(KEY)
+    orig=get('tailscale.settings.original_domain')
+    restore=False
+    if old.endswith('.ts.net') and orig and orig!=old and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}',orig):
+        try: restore=json.loads(run('tailscale','status','--json')).get('MagicDNSSuffix')==old
+        except (ValueError,sp.SubprocessError): pass
+    if sha==PATCHED and not restore: return 'LAN domain protection already installed'
+    if run('uci','changes','dhcp'): raise RuntimeError('Uncommitted DHCP edits')
+    backup=root/'etc/kolynchek-update/lan-backup'
+    backup.mkdir(mode=0o700,parents=True,exist_ok=True)
+    dhcp=root/'etc/config/dhcp'
+    if sha==STOCK:
+        data=patch(p.read_text()).encode()
+        if hashlib.sha256(data).hexdigest()!=PATCHED: raise ValueError('Unexpected helper output')
+        shutil.copy2(p,backup/'gl_tailscale')
+    shutil.copy2(dhcp,backup/'dhcp')
+    try:
+        if sha==STOCK:
+            with tempfile.TemporaryDirectory(dir=p.parent) as stage:
+                tmp=Path(stage)/p.name
+                tmp.write_bytes(data)
+                tmp.chmod(0o755)
+                run('sh','-n',str(tmp))
+                tmp.replace(p)
+        if restore:
+            run('uci','set',KEY+'='+orig)
+            run('uci','commit','dhcp')
+            run('/etc/init.d/dnsmasq','restart')
+            if get(KEY)!=orig: raise RuntimeError('DHCP verification failed')
+    except Exception:
+        if sha==STOCK: shutil.copy2(backup/'gl_tailscale',p)
+        if restore:
+            sp.run(['uci','-q','revert',KEY])
+            shutil.copy2(backup/'dhcp',dhcp)
+            run('/etc/init.d/dnsmasq','restart')
+        raise
+    return 'LAN domain protection installed'+('; original domain restored' if restore else '')
+
+if __name__=='__main__':
+    os.umask(0o077)
+    print(install())
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_sites.py" <<'BERYL_FILE'
 """Personal direct domains, shared across subscriptions."""
 import os,re,tempfile
@@ -1002,7 +1082,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.15.0-r1'
+VERSION='1.15.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2235,7 +2315,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.15.0-r1'
+logstep 'Начало установки 1.15.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites; do
@@ -2340,6 +2420,9 @@ if [ -s "$W/preserved" ]; then
  logstep 'Настройки и личные правила совпадают'
 fi
 apk info -e beryl-vpn luci-app-beryl
+lan_result=$(python3 -B /usr/libexec/beryl_lan.py) || { logstep 'Ошибка проверки локального домена'; exit 1; }
+logstep "$lan_result"
+echo "$lan_result"
 if [ -f "$0" ]; then
  python3 -B - "$0" <<'RECORD'
 import base64,hashlib,json,sys
