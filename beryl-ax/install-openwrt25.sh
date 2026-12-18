@@ -38,8 +38,8 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.9.0-r1
-pkgdesc = Beryl VPN for OpenWrt 25
+pkgver = 1.10.0-r2
+pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
 size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
@@ -52,7 +52,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.9.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.10.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -245,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
     def allowed(self):
         if hmac.compare_digest(self.headers.get('Authorization','').encode(),auth.encode()): return True
         self.send_response(401)
-        self.send_header('WWW-Authenticate','Basic realm="Beryl VPN"')
+        self.send_header('WWW-Authenticate','Basic realm="Kolynchek VPN"')
         self.end_headers()
         return False
     def do_GET(self):
@@ -344,11 +344,11 @@ BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl.html" <<'BERYL_FILE'
 <!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Beryl VPN</title>
+<title>Kolynchek VPN</title>
 <style>
 *{box-sizing:border-box}body{background:#0d1621;color:#e5eef9;font:16px/1.5 system-ui;margin:5vh auto;padding:16px;max-width:650px}small,output{color:#6ce5c1}h1{margin:0;font-size:38px;letter-spacing:-1px}section{background:#192736;padding:22px;border-radius:20px;margin:18px 0}label{display:block;font-size:14px;color:#bdd0df}input,select,button{border:1px solid #415366;background:#101a27;color:white;padding:12px;border-radius:10px;font:inherit;margin:6px 0 14px;width:100%}button{width:auto;background:#294157;cursor:pointer;margin:4px}button:first-child{background:#6ce5c1;color:#102936;font-weight:700}div{display:flex;gap:12px}div label{flex:1;min-width:0}p{color:#adc1d3;font-size:14px}#del{color:#ffb2a8}
 </style>
-<small>GL-MT3000　 /　 OPENWRT</small><h1>Beryl VPN</h1>
+<small>GL-MT3000　 /　 OPENWRT</small><h1>Kolynchek VPN</h1>
 <section><output id="status">Загрузка…</output><p>Белый список идёт напрямую. Остальной TCP и UDP из основной сети идёт через Xray. При активной фильтрации пересылка IPv6 заблокирована.</p>
 <button data-a="refresh">Обновить списки и подписку</button><button id="restart" data-a="restart">Перезапустить VPN</button><button data-a="stop">Выключить VPN</button></section>
 <section><label>Подписка<select id="profiles"></select></label>
@@ -844,6 +844,50 @@ if __name__=='__main__':
     print(json.dumps(result))
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
+cat > "$W/luci/usr/libexec/beryl_ip.py" <<'BERYL_FILE'
+"""Public IPv4 lookups requested by LuCI. Cache in RAM per active tunnel."""
+import fcntl,ipaddress,subprocess as sp,sys,time
+import beryl as b
+
+def lookup(route):
+    opts=['--noproxy','*'] if route=='wan' else ['--noproxy','','--proxy','socks5h://127.0.0.1:10809']
+    for url in ('https://api.ipify.org','https://ipv4.icanhazip.com'):
+        try:
+            r=sp.run(['curl','-q','-4fsS','--max-time','5','--max-filesize','128',*opts,url],
+                     capture_output=True,timeout=7,check=True)
+            addr=ipaddress.IPv4Address(r.stdout.decode().strip())
+            if addr.is_global and not addr.is_multicast: return str(addr)
+        except (ValueError,OSError,sp.SubprocessError): pass
+    return ''
+
+def cached(route,key):
+    name='ip-'+route
+    try:
+        record=b.read(name)
+        if record['key']==key and time.monotonic()<record['until']: return record['ip']
+    except (OSError,ValueError,KeyError): pass
+    with (b.D/(name+'.lock')).open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: return None
+        sp.Popen([sys.executable,'-B',__file__,route,key],stdin=sp.DEVNULL,stdout=sp.DEVNULL,
+                 stderr=sp.DEVNULL,start_new_session=True,pass_fds=(lock.fileno(),))
+    return None
+
+def state(data):
+    if data.get('error'): return
+    try:
+        data['wan_ip']=cached('wan','direct')
+        if data.get('enabled') and data.get('message','').startswith('Работает · '):
+            st=(b.D/'active.json').stat()
+            data['vpn_ip']=cached('vpn',str(st.st_ino)+'-'+str(st.st_mtime_ns))
+    except OSError: pass
+
+if __name__=='__main__':
+    route,key=sys.argv[1:]
+    ip=lookup(route)
+    b.save('ip-'+route,dict(ip=ip,key=key,until=time.monotonic()+(60 if ip else 10)))
+BERYL_FILE
+mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_probe.py" <<'BERYL_FILE'
 """One subscription check, independent of the routing service."""
 import fcntl, hashlib, json, os, re, socket, statistics, subprocess as sp, sys, time
@@ -988,18 +1032,21 @@ try:
   conn.request('POST','/',json.dumps({k:args.get(k,'') for k in keys}),headers)
  r=conn.getresponse()
  data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
- if sys.argv[2]=='state': beryl_probe.state(data)
+ if sys.argv[2]=='state':
+  beryl_probe.state(data)
+  import beryl_ip
+  beryl_ip.state(data)
  print(json.dumps(data))
 except Exception:
  print('{"error":"offline"}')
 BERYL_FILE
 mkdir -p "$W/luci/usr/share/luci/menu.d"
 cat > "$W/luci/usr/share/luci/menu.d/beryl.json" <<'BERYL_FILE'
-{"admin/network/beryl":{"title":"Beryl VPN","order":65,"action":{"type":"view","path":"beryl"},"depends":{"acl":["luci-app-beryl"]}}}
+{"admin/network/beryl":{"title":"Kolynchek VPN","order":65,"action":{"type":"view","path":"beryl"},"depends":{"acl":["luci-app-beryl"]}}}
 BERYL_FILE
 mkdir -p "$W/luci/usr/share/rpcd/acl.d"
 cat > "$W/luci/usr/share/rpcd/acl.d/beryl.json" <<'BERYL_FILE'
-{"luci-app-beryl":{"description":"Manage Beryl VPN","read":{"ubus":{"beryl":["state"]}},"write":{"ubus":{"beryl":["apply"]}}}}
+{"luci-app-beryl":{"description":"Manage Kolynchek VPN","read":{"ubus":{"beryl":["state"]}},"write":{"ubus":{"beryl":["apply"]}}}}
 BERYL_FILE
 mkdir -p "$W/luci/www/luci-static/resources/view"
 cat > "$W/luci/www/luci-static/resources/view/beryl.js" <<'BERYL_FILE'
@@ -1016,6 +1063,10 @@ return view.extend({
  render:function(data){
   var profiles=E('select'), name=E('input',{placeholder:'Основная'}), url=E('input',{type:'password',autocomplete:'new-password',placeholder:'https://…'}),
   interval=E('input',{type:'number',min:0,max:720}), nodes=E('select'), status=E('p'), last, switching=false;
+  const wanIP=E('strong'),vpnIP=E('strong',{'aria-live':'polite'}),ipNote=E('span');
+  const ipBlock=E('div',{style:'display:flex;flex-wrap:wrap;gap:8px 26px;padding:10px 12px;margin:0 0 14px;border:1px solid #8885;border-radius:6px;font-variant-numeric:tabular-nums'},[
+   E('span',{},['Внешний IP без VPN · ',wanIP]),E('span',{},['IP через VPN · ',vpnIP]),ipNote]);
+  function displayIP(ip){return ip==null?'Проверка…':ip||'Нет ответа'}
   function row(label,field){return E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},label),E('div',{class:'cbi-value-field'},[field])])}
   function update(s,init){
    const phase=!s.auto?'Xray запущен, проверка отключена':
@@ -1023,6 +1074,12 @@ return view.extend({
     s.health==='Ожидание проверки'?'Xray запущен, ждём проверки HTTPS':
     (s.health||'').startsWith('Туннель не отвечает')?'Туннель не отвечает':'Нет подтверждения связи';
    if(!switching)status.textContent=s.error?'Панель Beryl недоступна':(s.time||'')+' '+(s.message||'').replace(/^Работает · /,phase+' · ');
+   wanIP.textContent=s.error?'—':displayIP(s.wan_ip);
+   if(!switching){
+    vpnIP.textContent=s.error?'—':!s.enabled?'Выключен':
+     s.vpn_ip===undefined?'Ожидание туннеля…':displayIP(s.vpn_ip);
+    ipNote.textContent=s.vpn_ip&&s.vpn_ip===s.wan_ip?'Адреса совпадают':'';
+   }
    if(s.error)return;
    if(init){
     profiles.replaceChildren(new Option('Новая подписка',''));
@@ -1081,6 +1138,8 @@ return view.extend({
    const target=nodes.value, profile=profiles.value;
    if(switching||!last.enabled||!target||target===last.country||profile!==last.current||url.value)return;
    switching=true;
+   vpnIP.textContent='Проверка…';
+   ipNote.textContent='';
    nodes.disabled=true;
    status.textContent='Переключение на '+target+'…';
    try{
@@ -1144,7 +1203,7 @@ return view.extend({
    E('div',{style:group+';margin:6px 0'},[restart,save,remove])]);
   update(data,true);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
-  return E('div',{},[E('h2',{},'Beryl VPN'),status,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
+  return E('div',{},[E('h2',{},'Kolynchek VPN'),status,ipBlock,E('p',{},'Белый список идёт напрямую. После запуска VPN применяется ко всей основной сети br-lan. Пересылка IPv6 блокируется.'),
    E('div',{class:'cbi-section'},[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Сервер',E('div',{},[nodes,E('div',{style:'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px'},[test,info]),E('div',{class:'cbi-value-description'},'🟢 HTTPS через VPN работает. 🔴 Нет соединения через VPN. ICMP — пинг, TCP — время подключения, если пинг недоступен. Проверка не переключает сервер.')])),row('Авторезерв',E('div',{},[E('label',{},[automatic,' Автоматически переключать сервер при сбое']),health,E('div',{class:'cbi-value-description'},'После трёх неудачных проверок роутер ищет рабочий сервер в текущей подписке. Обратно автоматически не переключается.')])),row('Обновление, ч (0 — вручную)',interval)]),
    E('div',{style:group},[start,stop,refresh,more]),
    E('p',{class:'cbi-value-description'},'Когда VPN включён, выбор сервера сразу переключает туннель. При этом соединения могут прерваться.')])
