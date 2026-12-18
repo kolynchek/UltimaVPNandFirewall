@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=c83e861f7fbf930be695359b832434e5ee0b4820063ffe4c524209ff9e46ca52
+sha=0ac9f9556d60405d4db8eed6bbebec48d3441542ad6ec0ed5128f0383c421ee0
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.14.0-r1
+pkgver = 1.14.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.14.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.14.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -339,6 +339,7 @@ class Handler(BaseHTTPRequestHandler):
         state.pop('server',None)
         state.update(auto=cfg.get('auto',True),health=health_status,event=event)
         if cfg['enabled'] and (not worker or worker.poll()!=None): state['message']='Процесс остановлен. Проверьте настройки'
+        state['ready']=not cfg['enabled'] or bool(worker and worker.poll() is None and (D/'armed').exists() and (D/'active.json').exists() and state.get('ready'))
         self.respond(json.dumps(state).encode())
     def do_POST(self):
         global cfg
@@ -595,10 +596,10 @@ def setting(key):
     cfg=json.loads(Path('/etc/beryl/settings').read_text())
     return cfg['profiles'][cfg['current']] if key=='url' else cfg[key]
 
-def status(message,names):
+def status(message,names,ready=False):
     if names:
         save('choices',{'key':hashlib.sha256(setting('url').encode()).hexdigest(),'names':names})
-    save('status',dict(time=time.strftime('%d.%m %H:%M'),message=message,names=names,country=message.split(' · ')[1] if message.startswith('Работает · ') else ''))
+    save('status',dict(ready=ready,time=time.strftime('%d.%m %H:%M'),message=message,names=names,country=message.split(' · ')[1] if message.startswith('Работает · ') else ''))
     (D/'status').chmod(0o600)
 
 cache=Path('/etc/beryl/last-good.gz')
@@ -717,7 +718,7 @@ def main():
                     applied=personal
                     save('sites-state',dict(applied=applied))
                     names,summary=oldnames,description
-                    status(summary+' · из памяти',names)
+                    status(summary+' · из памяти',names,bool(child and child.poll() is None))
                     due=time.monotonic()+60 if interval else float('inf')
                 del cached
             except Exception:
@@ -743,7 +744,7 @@ def main():
                 refresh.unlink(missing_ok=True)
                 phase='подписка'
                 try:
-                    status(summary+' · обновление подписки' if child else 'Загрузка подписки',names)
+                    status(summary+' · обновление подписки' if child else 'Загрузка подписки',names,bool(child and child.poll() is None))
                     current=read('active.json') if child else None
                     note=''
                     try:
@@ -772,7 +773,7 @@ def main():
                         selected={'proxy':current['outbounds'][0]}
                         note=' · '+phase+' — текущий узел сохранён'
                     phase='белый список'
-                    status(summary+' · фоновое обновление списков' if child else 'Подключение · '+wanted,names)
+                    status(summary+' · фоновое обновление списков' if child else 'Подключение · '+wanted,names,bool(child and child.poll() is None))
                     personal=sites.load()
                     fast=not child and template is not None
                     if fast:
@@ -813,7 +814,7 @@ def main():
                     phase='сохранение на следующий запуск'
                     persist(names,summary,cfg)
                     if not fast: save("lists-ok",time.time())
-                    status(summary+' · '+result+note,names)
+                    status(summary+' · '+result+note,names,bool(child and child.poll() is None))
                     template=None
                     del cfg,db,current
                     due=time.monotonic()+(60 if fast or note==' · подписка из памяти' else interval) if interval else float('inf')
@@ -1001,7 +1002,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.14.0-r1'
+VERSION='1.14.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1074,14 +1075,20 @@ def start(action):
         sp.Popen([sys.executable,'-B',__file__,action],pass_fds=(f.fileno(),),
             stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True)
 
+def record(event):
+    path=RAM/'updater.log'
+    with path.open('w' if path.exists() and path.stat().st_size>16384 else 'a') as f:
+        print(time.strftime('%H:%M:%S'),event,file=f)
+
 def install(script,v,enabled):
+    record('start '+v)
     write(RAM/'install.sh',script)
     run('sh',RAM/'install.sh','--force',timeout=300)
     for _ in range(45):
         try:
             state=json.loads(run('ubus','call','beryl','state',timeout=7))
             if (state['update']['version']==v and state['enabled']==enabled
-                and (not enabled or state['message'].startswith('Работает · '))):
+                and (not enabled or state.get('ready',state.get('message','').startswith('Работает · ')))):
                 return
         except Exception: pass
         time.sleep(1)
@@ -1111,7 +1118,8 @@ def main(action):
     note('Установка '+target['version']+'…')
     try:
         install(script,target['version'],enabled)
-    except Exception:
+    except Exception as exc:
+        record('rollback '+type(exc).__name__+' '+str(getattr(exc,'returncode','')))
         note('Восстановление прежней версии…')
         try:
             for src in backup.iterdir():
@@ -1123,6 +1131,7 @@ def main(action):
         return
     write(ROOT/'previous',json.dumps(current).encode())
 
+    record('success '+target['version'])
     note('Установлена '+target['version']+'. Обновите страницу LuCI.')
 
 if __name__=='__main__':
@@ -1657,8 +1666,8 @@ try:
  r=conn.getresponse()
  data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
  if sys.argv[2]=='state':
-  data['diag']=beryl_diag.state()
   data['update']=beryl_update.status()
+  if not data['update']['busy']: data['diag']=beryl_diag.state()
   data['sites']=beryl_sites.load()
   try: applied=beryl_probe.b.read('sites-state')
   except (OSError,ValueError): applied={}
@@ -1701,6 +1710,7 @@ return view.extend({
   function displayIP(ip){return ip==null?'Проверка…':ip||'Нет ответа'}
   function row(label,field){return E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},label),E('div',{class:'cbi-value-field'},[field])])}
   function update(s,init){
+   if(!s||s.error||typeof s.enabled!=='boolean'){updateInfo.textContent='Ожидаем ответ службы…';return}
    const phase=!s.auto?'Xray запущен, проверка отключена':
     (s.health||'').startsWith('Туннель доступен')?'VPN работает':
     s.health==='Ожидание проверки'?'Xray запущен, ждём проверки HTTPS':
@@ -1712,13 +1722,12 @@ return view.extend({
      s.vpn_ip===undefined?'Ожидание туннеля…':displayIP(s.vpn_ip);
     ipNote.textContent=s.vpn_ip&&s.vpn_ip===s.wan_ip?'Адреса совпадают':'';
    }
-   if(s.error)return;
-   if(init){
+   if(init||!last){
     profiles.replaceChildren(new Option('Новая подписка',''));
     (s.profiles||[]).forEach(function(n){profiles.add(new Option(n,n))});
     profiles.value=name.value=s.current||'';interval.value=s.interval;url.value='';
    }
-   last=s;showSites(s);showDiag(s.diag||{});
+   last=s;showSites(s);if(s.diag)showDiag(s.diag);
    summary.textContent=[s.current||'Нет подписки',s.country,s.auto?'Авторезерв включён':'Авторезерв выключен',s.enabled?s.health:''].filter(Boolean).join(' · ');showUpdate(s.update);
    automatic.checked=!!s.auto;
    health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
@@ -2018,10 +2027,30 @@ if ! uci -q get 'dhcp.@dnsmasq[0]' >/dev/null || [ ! -x /etc/init.d/dnsmasq ]; t
 fi
 [ -z "$(uci changes dhcp)" ] || die 'Сначала примените или отмените несохранённые изменения DHCP в LuCI.'
 apk --no-network --allow-untrusted add --simulate "$W"/*.apk
-restart=0
-if [ -x /etc/init.d/beryl ] && pidof xray >/dev/null; then restart=1; fi
+logdir=/tmp/kolynchek-update
+mkdir -p "$logdir"
+chmod 700 "$logdir"
+journal="$logdir/installer.log"
+logstep() { echo "$(date +%T) $1" >>"$journal"; }
+if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
+logstep 'Начало установки 1.14.1-r1'
+oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
+case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
+for f in settings sites; do
+ if [ -f "/etc/beryl/$f" ]; then sha256sum "/etc/beryl/$f" >>"$W/preserved"; fi
+done
 apk --no-network --allow-untrusted add "$W"/*.apk
-if [ "$restart" = 1 ] || [ -s /var/run/beryl.pid ]; then /etc/init.d/beryl stop || :; fi
+logstep 'Пакеты установлены'
+if [ -n "$oldpid" ] && [ -f "/proc/$oldpid/cmdline" ] && grep -aq 'beryl-panel.py' "/proc/$oldpid/cmdline"; then
+ /etc/init.d/beryl stop || :
+ n=0
+ while kill -0 "$oldpid" 2>/dev/null; do
+  n=$((n+1))
+  [ "$n" -lt 100 ] || { logstep 'Ошибка остановки'; die 'Старая служба не завершилась'; }
+  sleep 1
+ done
+ logstep 'Предыдущая служба остановлена'
+fi
 # YouTube DNS
 yt_domains='/youtube.com/youtu.be/youtube-nocookie.com/ytimg.com/googlevideo.com/youtubei.googleapis.com/youtube.googleapis.com/yt3.ggpht.com/'
 yt_key='dhcp.@dnsmasq[0].server'
@@ -2056,13 +2085,58 @@ for cache in /tmp/luci-indexcache.*; do [ ! -f "$cache" ] || rm "$cache"; done
 test -L /etc/rc.d/S99beryl
 /etc/init.d/beryl start
 /etc/init.d/rpcd enable
-if pidof rpcd >/dev/null; then /etc/init.d/rpcd reload; else /etc/init.d/rpcd start; fi
-n=0
-until ubus call beryl state 2>/dev/null | grep -q '"enabled"'; do
- n=$((n+1))
- [ "$n" -lt 25 ] || die 'Пакеты установлены, но служба не ответила. Проверьте logread.'
- sleep 1
-done
+logstep 'Запуск панели'
+rpc_ready() {
+ schema=$(ubus -v list beryl 2>/dev/null) || return 1
+ case "$schema" in *'"state"'*'"apply"'*'"sites"'*) return 0 ;; *) return 1 ;; esac
+}
+if ! pidof rpcd >/dev/null; then /etc/init.d/rpcd start
+elif ! rpc_ready; then /etc/init.d/rpcd reload
+else logstep 'Регистрация rpcd сохранена'
+fi
+python3 -B - "$journal" <<'READY'
+import json,sys,time,subprocess
+from pathlib import Path
+sys.path.insert(0,'/usr/libexec')
+from beryl_update import VERSION
+def log(msg):
+    with open(sys.argv[1],'a') as f: print(time.strftime('%H:%M:%S'),msg,file=f)
+cfg=Path('/etc/beryl/settings')
+enabled=json.loads(cfg.read_bytes())['enabled'] if cfg.exists() else False
+deadline=time.monotonic()+120
+last=''
+while time.monotonic()<deadline:
+    stage='ubus'
+    try:
+        def run(*cmd):
+            return subprocess.check_output(cmd,stderr=subprocess.DEVNULL,timeout=10)
+        state=json.loads(run('ubus','call','beryl','state'))
+        stage='панель'
+        if state.get('enabled')!=enabled or state.get('update',{}).get('version')!=VERSION: raise ValueError()
+        if enabled:
+            stage='запуск туннеля'
+            if not state.get('ready'): raise ValueError()
+            stage='API Xray'
+            active=json.loads(Path('/tmp/beryl-vpn/active.json').read_bytes())['routing']['rules']
+            live=json.loads(run('xray','api','lsrules','-s','127.0.0.1:10085','-t','5'))['rules']
+            if not active or [(r['ruleTag'],r['outboundTag']) for r in active]!=[(r['ruleTag'],r['tag']) for r in live]: raise ValueError()
+            stage='TPROXY'
+            if b'tproxy' not in run('nft','list','table','inet','beryl_vpn'): raise ValueError()
+        log('Проверка службы пройдена '+VERSION)
+        break
+    except Exception as e:
+        result=stage+' '+type(e).__name__
+        if result!=last: log('Ожидание: '+result)
+        last=result
+        time.sleep(2)
+else:
+    log('Тайм-аут: '+last)
+    sys.exit(1)
+READY
+if [ -s "$W/preserved" ]; then
+ sha256sum -c "$W/preserved" || { logstep 'Настройки изменились'; die 'Настройки изменились'; }
+ logstep 'Настройки и личные правила совпадают'
+fi
 apk info -e beryl-vpn luci-app-beryl
 if [ -f "$0" ]; then
  python3 -B - "$0" <<'RECORD'
@@ -2075,6 +2149,7 @@ ROOT.mkdir(mode=0o700,exist_ok=True)
 write(ROOT/'current',json.dumps(dict(version=VERSION,installer=base64.b64encode(payload).decode(),sha256=hashlib.sha256(payload).hexdigest())).encode())
 RECORD
 fi
+logstep 'Установка завершена'
 echo 'Kolynchek VPN установлен. Автозапуск S99 включён.'
 port=$(uci -q get uhttpd.main.listen_https | awk '{print $1}' | sed 's/.*://')
 case "$port" in ''|*[!0-9]*) port=443 ;; esac
