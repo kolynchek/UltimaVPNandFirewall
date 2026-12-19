@@ -116,7 +116,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.30.0-r1
+pkgver = 1.30.0-r3
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +130,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.30.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.30.0-r3.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -3261,26 +3261,55 @@ def validate(x,old):
     zone(c['zone'])
     if c['chat']!=old.get('chat') and old.get('token') and not x.get('token'):raise ValueError()
     return c
-def send(c,text):
-    if not c['enabled']:return False
-    conn=http.client.HTTPSConnection('api.telegram.org',timeout=6,context=ssl.create_default_context())
+def deliver(c,text,lookup=None):
+    import subprocess as sp
+    if not re.fullmatch(r'[0-9]{5,16}:[A-Za-z0-9_-]{30,100}',c.get('token','')):return 'config'
+    body=json.dumps(dict(chat_id=c['chat'],text=c['router']+' · '+text))
+    if lookup:body=json.dumps(dict(limit=100,timeout=0))
+    method='getUpdates' if lookup else 'sendMessage'
+    config='url = "https://api.telegram.org/bot'+c['token']+'/'+method+'"\ndata-raw = '+json.dumps(body)+'\n'
+    cmd=['curl','-q','-s','--max-time','7','--noproxy','','-H','Content-Type: application/json','-K','-']
+    if read(P/'settings',{}).get('enabled'):
+        cmd+=['--proxy','socks5h://127.0.0.1:10809']
+    else:cmd+=['--proxy','']
     try:
-        body=json.dumps(dict(chat_id=c['chat'],text=c['router']+' · '+text,disable_notification=False))
-        conn.request('POST','/bot'+c['token']+'/sendMessage',body,{'Content-Type':'application/json'})
-        r=conn.getresponse()
-        return r.status==200 and json.loads(r.read(65536)).get('ok') is True
-    except Exception:return False
-    finally:conn.close()
+        r=sp.run(cmd,input=config.encode(),capture_output=True,timeout=9)
+        if r.returncode:return 'network'
+        data=json.loads(r.stdout)
+        if lookup and data.get('ok') is True:return match_chat(data.get('result',[]),lookup)
+        if data.get('ok') is True:return 'sent'
+        return {409:'conflict',401:'token',403:'blocked',400:'chat',429:'limit'}.get(data.get('error_code'),'network')
+    except Exception:return 'network'
+
+def match_chat(updates,code):
+    ids=set()
+    for item in updates:
+        msg=item.get('message',{})
+        if msg.get('text','').strip()!=code:continue
+        chat=msg.get('chat',{})
+        if chat.get('type') in ('private','group','supergroup') and type(chat.get('id'))==int:ids.add(str(chat['id']))
+    return ids.pop() if len(ids)==1 else 'missing'
+
+def send(c,text):
+    return c['enabled'] and deliver(c,text)=='sent'
 def manage(action,x):
     c=read(CONF,DEFAULT)
+    if action=='lookup':
+        code=x.get('code','')
+        if not re.fullmatch('/kol_[a-f0-9]{16}',code):return dict(reason='missing')
+        result=deliver(dict(token=x.get('token',''),router='',chat=''),'',code)
+        return dict(chat=result) if re.fullmatch('-?[0-9]+',result) else dict(reason='token' if result=='config' else result)
     if action=='test':
-        return dict(ok=send(c,'Проверка уведомлений Kolynchek VPN'))
+        if not c.get('enabled'):return dict(ok=False,reason='off')
+        reason=deliver(c,'Проверка уведомлений Kolynchek VPN')
+        return dict(ok=reason=='sent',reason=reason)
     if action in ('save','off','forget'):
         (D/'tg-switch').unlink(missing_ok=True)
         if action=='forget':
             CONF.unlink(missing_ok=True);c=DEFAULT
         else:
-            c=validate(x,c) if action=='save' else dict(c,enabled=False)
+            try:c=validate(x,c) if action=='save' else dict(c,enabled=False)
+            except Exception:return dict(invalid=True)
             write(CONF,c)
         STATE.unlink(missing_ok=True)
         (D/'tg-last').unlink(missing_ok=True)
@@ -3389,7 +3418,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.30.0-r1'
+VERSION='1.30.0-r3'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4612,7 +4641,7 @@ try:
  sys.dont_write_bytecode=True
  if sys.argv[2]=='apply':
   args=json.load(sys.stdin)
-  if args.get('action') in ('tg_status','tg_save','tg_test','tg_off','tg_forget'):
+  if args.get('action') in ('tg_lookup','tg_status','tg_save','tg_test','tg_off','tg_forget'):
    import beryl_telegram
    print(json.dumps(beryl_telegram.manage(args['action'][3:],json.loads(args.get('sites') or '{}'))))
    sys.exit()
@@ -16024,6 +16053,7 @@ return view.extend({
   let loaded30=false,busy30=false;
   async function tgCall30(op){
    if(busy30)return;
+   if(op==='test'&&tg30.token.value){msg30.textContent='Сначала сохраните введённый токен.';return}
    if(op==='forget'&&!confirm('Удалить токен и настройки Telegram с роутера?'))return;
    busy30=true;
    const obj={};
@@ -16037,9 +16067,11 @@ return view.extend({
     msg30.textContent='Выполняется…';
     const r=await writeSites('tg_'+op,JSON.stringify(obj));
     if(op==='test'){
-     msg30.textContent=r.ok?'Telegram подтвердил приём тестового сообщения.':'Отправка не подтверждена. Проверьте включение, токен, Chat ID, /start и доступ к Telegram.';
+     const why={off:'Отправка выключена. Включите «Отправлять уведомления» и сохраните настройки.',token:'Telegram отклонил токен.',config:'Сначала сохраните токен и Chat ID.',chat:'Проверьте Chat ID и отправьте /start боту.',blocked:'Бот заблокирован или нет доступа к чату.',limit:'Telegram ограничил частоту. Повторите позже.',network:'Нет ответа Telegram. Проверьте соединение и VPN.'};
+     msg30.textContent=r.ok?'Telegram подтвердил приём тестового сообщения.':(why[r.reason]||'Нет подтверждения от роутера. Проверьте чат.');
      return;
     }
+    if(r.invalid){msg30.textContent='Проверьте токен, числовой Chat ID, имя, время и часовой пояс. Для смены чата повторите токен.';return}
     if(!r.config)throw Error();
     loaded30=true;
     for(const [k,v] of Object.entries(tg30)){
@@ -16048,16 +16080,43 @@ return view.extend({
     tg30.token.placeholder=r.saved?'Сохранён · пустое поле сохраняет токен':'Токен от BotFather';
     Object.keys(checks30).forEach(k=>checks30[k].checked=r.config.events.includes(k));
     msg30.textContent=[r.config.enabled?'Уведомления включены':'Отправка выключена',r.saved?'Токен сохранён':'Токен не задан','В очереди '+r.pending,r.status].filter(Boolean).join(' · ');
-   }catch(e){msg30.textContent='Проверьте токен, числовой Chat ID, имя, время и часовой пояс. Для смены чата повторите токен.'}
+   }catch(e){msg30.textContent='Роутер не подтвердил операцию. Нажмите «Обновить статус» перед повтором.'}
    finally{busy30=false;buttons.forEach(b=>b.disabled=false)}
   }
-  tgBox30.append(E('h3',{},'Уведомления Telegram'),E('p',{},'Создайте бота через @BotFather, откройте его и отправьте /start. Укажите числовой ID личного чата или группы. Команды бот не принимает. Используйте защищённое подключение к LuCI.'),
+  const code30=E('code'),lookupNote30=E('p',{'aria-live':'polite'});
+  function newCode30(){
+   code30.textContent='/kol_'+Array.from(crypto.getRandomValues(new Uint8Array(8)),v=>v.toString(16).padStart(2,'0')).join('');
+  }
+  newCode30();
+  const lookup30=btn14('Узнать Chat ID',async()=>{
+   if(!tg30.token.value.trim()){lookupNote30.textContent='Для поиска введите токен от BotFather. Сохранённый токен не показывается.';return}
+   lookup30.disabled=true;
+   try{
+    lookupNote30.textContent='Проверяю сообщения бота…';
+    const r=await writeSites('tg_lookup',JSON.stringify({token:tg30.token.value.trim(),code:code30.textContent}));
+    if(r.chat){
+     tg30.chat.value=r.chat;newCode30();
+     lookupNote30.textContent='Chat ID подставлен. Проверьте его и сохраните настройки.';
+    }else lookupNote30.textContent=({token:'Проверьте токен от BotFather.',missing:'Код не найден. Отправьте боту команду, показанную выше, и повторите поиск.',conflict:'У бота подключён другой обработчик сообщений. Используйте отдельного бота.'})[r.reason]||'Нет ответа. Проверьте доступ к Telegram и повторите.';
+   }catch(e){lookupNote30.textContent='Не удалось проверить чат. Повторите попытку.'}
+   finally{lookup30.disabled=false}
+  });
+  const guide30=E('details',{style:box23},[E('summary',{},'Как создать бота, получить токен и узнать Chat ID'),
+   E('ol',{style:'padding-left:22px;line-height:1.6'},[
+    E('li',{},['Откройте ',E('a',{href:'https://t.me/BotFather',target:'_blank',rel:'noopener noreferrer'},'@BotFather'),' в Telegram. Нажмите «Запустить» и отправьте /newbot.']),
+    E('li',{},'Введите название бота, затем свободное имя пользователя на латинице с окончанием bot, например MyBerylAlertsBot.'),
+    E('li',{},'Скопируйте токен из ответа BotFather в поле «Токен» ниже. Для существующего бота используйте /mybots → ваш бот → API Token. Никому не пересылайте токен.'),
+    E('li',{},['Откройте созданного бота, отправьте /start, затем отдельным сообщением команду ',code30,'. Для группы добавьте туда бота и отправьте команду в группе.']),
+    E('li',{},'Нажмите «Узнать Chat ID» ниже. Роутер разово проверит последние сообщения отдельного бота через Telegram API. В поле Chat ID появится номер чата. Если знаете номер, введите его вручную.'),
+    E('li',{},'Отметьте «Отправлять уведомления», нажмите «Сохранить Telegram», затем «Отправить тест».')
+   ]),lookup30,lookupNote30]);
+  tgBox30.append(E('h3',{},'Уведомления Telegram'),guide30,E('small',{},'Используйте защищённое подключение к LuCI. Бот не принимает команды управления.'),
    row('Имя роутера',tg30.router),row('Токен',tg30.token),row('Chat ID',tg30.chat),
    row('Часовой пояс',tg30.zone),E('small',{},'Например Europe/Moscow или Router для времени роутера. Сводка за предыдущий день по часам роутера.'),row('Время отчёта',tg30.hour),
    E('div',{style:group},Object.entries(checks30).map(([k,v])=>E('label',{},[v,' '+topics30[k]]))),
    E('p',{},[E('label',{},[tg30.enabled,' Отправлять уведомления'])]),msg30,
    E('div',{style:group},[['save','Сохранить Telegram'],['test','Отправить тест'],['status','Обновить статус'],['off','Отключить отправку'],['forget','Удалить токен']].map(([key,title])=>btn14(title,()=>tgCall30(key)))),
-   E('small',{},'Сначала сохраните параметры. Тест использует сохранённый чат. Изменение настроек очищает очередь. Токен хранится на роутере и не входит в экспорт.'));
+   E('small',{},'Для теста включите отправку и сохраните параметры. При работающем VPN бот использует туннель. Изменение настроек очищает очередь. Токен хранится на роутере и не входит в экспорт.'));
   const pages=[
    ['Обзор',[ipBlock,summary,alert26,timeline24,dashboard,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[filters29,row('Сервер',nodes),route27,E('div',{style:group},[test,info]),starsBox,reserve23,subgroups,quality27,
@@ -16125,7 +16184,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.30.0-r1'
+logstep 'Начало установки 1.30.0-r3'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
