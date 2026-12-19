@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=9a2109807a13d4d707d3090c43330631c9c5896da3e27d56c17d48f12f555690
+sha=e2f92b30446c94c9bf07d84eccad919ee00455d72f4d97fdd5b1c0fa69605d2b
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -65,13 +65,14 @@ if [ "$mode" != --build-only ]; then
  case "$ip" in ''|*[!0-9.]*) die 'Нужен IPv4-адрес network.lan.ipaddr.' ;; esac
  ip -4 addr show dev "$lan" | grep -Fq "inet $ip/" || die 'Адрес LAN не совпадает с активным.'
  ip -4 route show default | grep -q '^default' || die 'Сначала подключите роутер к интернету.'
+ if [ ! -x /etc/init.d/beryl-doh ] && netstat -ln | grep -Eq ':(15353|15354)[[:space:]]'; then die 'Порты DNS 15353 или 15354 уже заняты.'; fi
  if [ ! -x /etc/init.d/beryl ]; then
   if ip -4 rule show | grep -Eq '^700:|lookup 12345([[:space:]]|$)'; then die 'Занято правило 700 или таблица 12345.'; fi
   if netstat -ln | grep -Eq ':(9443|10085|10809|12345)[[:space:]]'; then die 'Занят один из портов 9443, 10085, 10809, 12345.'; fi
  fi
  echo "LAN $lan ($ip). Проверка пройдена."
  [ "$mode" != --check ] || exit 0
- deps='python3 xray-core curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ deps='python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
  missing=''
  for dep in $deps; do
   apk info -e "$dep" >/dev/null 2>&1 || missing="$missing $dep"
@@ -104,12 +105,12 @@ def build(name,tree,deps):
             meta=tar.gettarinfo(str(f),str(f.relative_to(root)))
             meta.uid=meta.gid=0
             meta.uname=meta.gname='root'
-            meta.mode=0o755 if f.name in ['beryl','beryl-fw'] and f.suffix=='' else 0o644
+            meta.mode=0o755 if f.name in ['beryl','beryl-fw','beryl-doh'] and f.suffix=='' else 0o644
             meta.pax_headers={'APK-TOOLS.checksum.SHA1':hashlib.sha1(f.read_bytes()).hexdigest()}
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.6-r1
+pkgver = 1.18.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,8 +124,8 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.6-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
-build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
+    (base/(name+'-1.18.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
 mkdir -p "$W/root/etc/init.d"
@@ -133,13 +134,71 @@ cat > "$W/root/etc/init.d/beryl" <<'BERYL_FILE'
 START=99
 STOP=10
 start() {
+ /etc/init.d/beryl-doh start
  start-stop-daemon -S -b -m -p /var/run/beryl.pid -x /usr/bin/python3 -- -B /usr/libexec/beryl-panel.py
 }
 stop() {
+ /etc/init.d/beryl-doh stop 2>/dev/null || :
  start-stop-daemon -K -p /var/run/beryl.pid
  sleep 2
  /usr/libexec/beryl-fw stop
 }
+BERYL_FILE
+mkdir -p "$W/root/etc/init.d"
+cat > "$W/root/etc/init.d/beryl-doh" <<'BERYL_FILE'
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+start_service() {
+ for name in bootstrap doh; do
+  procd_open_instance "$name"
+  procd_set_param command /usr/sbin/dnscrypt-proxy -config "/usr/libexec/beryl-$name.toml"
+  procd_set_param respawn 3600 10 0
+  procd_close_instance
+ done
+ procd_open_instance policy
+ procd_set_param command /usr/bin/python3 -B /usr/libexec/beryl_dns.py
+ procd_set_param respawn 3600 5 0
+ procd_close_instance
+}
+stop_service() {
+ if [ -f /tmp/dnsmasq.d/beryl-doh.conf ]; then
+  rm -f /tmp/dnsmasq.d/beryl-doh.conf
+  /etc/init.d/dnsmasq restart
+ fi
+}
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl-bootstrap.toml" <<'BERYL_FILE'
+server_names = ['quad-a','quad-b']
+listen_addresses = ['127.0.0.1:15353']
+force_tcp = true
+ignore_system_dns = true
+netprobe_timeout = 0
+bootstrap_resolvers = []
+timeout = 4500
+cache = false
+[static]
+[static.'quad-a']
+stamp = 'sdns://AgAAAAAAAAAABzkuOS45LjkADWRucy5xdWFkOS5uZXQKL2Rucy1xdWVyeQ'
+[static.'quad-b']
+stamp = 'sdns://AgAAAAAAAAAADzE0OS4xMTIuMTEyLjExMgANZG5zLnF1YWQ5Lm5ldAovZG5zLXF1ZXJ5'
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl-doh.toml" <<'BERYL_FILE'
+server_names = ['quad-a','quad-b']
+listen_addresses = ['127.0.0.1:15354']
+proxy = 'socks5://127.0.0.1:10809'
+force_tcp = true
+ignore_system_dns = true
+netprobe_timeout = 0
+bootstrap_resolvers = []
+timeout = 4500
+cache = false
+[static]
+[static.'quad-a']
+stamp = 'sdns://AgAAAAAAAAAABzkuOS45LjkADWRucy5xdWFkOS5uZXQKL2Rucy1xdWVyeQ'
+[static.'quad-b']
+stamp = 'sdns://AgAAAAAAAAAADzE0OS4xMTIuMTEyLjExMgANZG5zLnF1YWQ5Lm5ldAovZG5zLXF1ZXJ5'
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl-fw" <<'BERYL_FILE'
@@ -1230,6 +1289,79 @@ def report(client=''):
                 first=min(days,default=''),sample=data.get('at',0))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_dns.py" <<'BERYL_FILE'
+"""Activate loopback-only encrypted DNS after testing the upstream."""
+import ipaddress,json,re,subprocess as sp,time
+from pathlib import Path
+D=Path('/tmp/beryl-vpn')
+CONF=Path('/tmp/dnsmasq.d/beryl-doh.conf')
+DIRECT='127.0.0.1#15353'
+VPN='127.0.0.1#15354'
+
+def txt(name,server='127.0.0.1'):
+    try:
+        p=sp.run(['nslookup','-type=TXT',name,server.replace('#',':')],capture_output=True,timeout=6,text=True)
+        return re.findall(r'text\s*=\s*"([^"]+)"',p.stdout)
+    except (OSError,sp.SubprocessError):return []
+
+def hosts():
+    try:out=json.loads((D/'active.json').read_bytes())['outbounds']
+    except (ValueError,OSError,KeyError):return []
+    names=set()
+    for o in out:
+        s=o.get('settings',{})
+        for item in [s]+s.get('vnext',[])+s.get('servers',[]):
+            if not isinstance(item,dict):continue
+            h=str(item.get('address','')).lower().rstrip('.')
+            if not re.fullmatch(r'[a-z0-9.-]{1,253}',h):continue
+            try:ipaddress.ip_address(h)
+            except ValueError:names.add(h)
+    return sorted(names)
+
+def config(upstream):
+    rules=['no-resolv','server='+upstream]
+    if upstream==VPN:
+        rules.extend('server=/'+h+'/'+DIRECT for h in hosts())
+    return '\n'.join(rules)+'\n'
+
+def apply(text):
+    old=CONF.read_text() if CONF.exists() else ''
+    if old==text:return
+    def put(value):
+        if not value:
+            CONF.unlink(missing_ok=True)
+            return
+        tmp=CONF.with_name('.beryl-doh-new')
+        tmp.write_text(value)
+        tmp.chmod(0o644)
+        tmp.replace(CONF)
+    put(text)
+    try:
+        sp.run(['dnsmasq','--test','-C',str(CONF)],check=True,timeout=5)
+        sp.run(['/etc/init.d/dnsmasq','restart'],timeout=20,check=True)
+    except Exception:
+        put(old)
+        sp.run(['/etc/init.d/dnsmasq','restart'],timeout=20)
+        raise
+
+def main():
+    failures=0
+    while True:
+        try:
+            armed=(D/'armed').exists()
+            if armed and 'doh' in txt('proto.on.quad9.net',VPN):
+                failures=0
+                apply(config(VPN))
+            else:
+                failures+=1
+                if (not armed or failures>=2 or not CONF.exists()) and 'doh' in txt('proto.on.quad9.net',DIRECT):
+                    apply(config(DIRECT))
+        except Exception:
+            sp.run(['logger','-t','beryl','Encrypted DNS setup failed'],timeout=3)
+        time.sleep(15)
+if __name__=='__main__':main()
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_health.py" <<'BERYL_FILE'
 """One bounded health round. No writes to settings or firewall here."""
 import subprocess as sp, socket, time, sys, json, os, hashlib
@@ -1481,7 +1613,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.6-r1'
+VERSION='1.18.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1624,6 +1756,42 @@ MCowBQYDK2VwAyEAR7JIO3iHPsO/SGTdhTDbIJWL5wUf9e7/HV0UPOuwurg=
 -----END PUBLIC KEY-----
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
+cat > "$W/luci/usr/libexec/beryl-bank.pem" <<'BERYL_FILE'
+-----BEGIN CERTIFICATE-----
+MIIFwjCCA6qgAwIBAgICEAAwDQYJKoZIhvcNAQELBQAwcDELMAkGA1UEBhMCUlUx
+PzA9BgNVBAoMNlRoZSBNaW5pc3RyeSBvZiBEaWdpdGFsIERldmVsb3BtZW50IGFu
+ZCBDb21tdW5pY2F0aW9uczEgMB4GA1UEAwwXUnVzc2lhbiBUcnVzdGVkIFJvb3Qg
+Q0EwHhcNMjIwMzAxMjEwNDE1WhcNMzIwMjI3MjEwNDE1WjBwMQswCQYDVQQGEwJS
+VTE/MD0GA1UECgw2VGhlIE1pbmlzdHJ5IG9mIERpZ2l0YWwgRGV2ZWxvcG1lbnQg
+YW5kIENvbW11bmljYXRpb25zMSAwHgYDVQQDDBdSdXNzaWFuIFRydXN0ZWQgUm9v
+dCBDQTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAMfFOZ8pUAL3+r2n
+qqE0Zp52selXsKGFYoG0GM5bwz1bSFtCt+AZQMhkWQheI3poZAToYJu69pHLKS6Q
+XBiwBC1cvzYmUYKMYZC7jE5YhEU2bSL0mX7NaMxMDmH2/NwuOVRj8OImVa5s1F4U
+zn4Kv3PFlDBjjSjXKVY9kmjUBsXQrIHeaqmUIsPIlNWUnimXS0I0abExqkbdrXbX
+YwCOXhOO2pDUx3ckmJlCMUGacUTnylyQW2VsJIyIGA8V0xzdaeUXg0VZ6ZmNUr5Y
+Ber/EAOLPb8NYpsAhJe2mXjMB/J9HNsoFMBFJ0lLOT/+dQvjbdRZoOT8eqJpWnVD
+U+QL/qEZnz57N88OWM3rabJkRNdU/Z7x5SFIM9FrqtN8xewsiBWBI0K6XFuOBOTD
+4V08o4TzJ8+Ccq5XlCUW2L48pZNCYuBDfBh7FxkB7qDgGDiaftEkZZfApRg2E+M9
+G8wkNKTPLDc4wH0FDTijhgxR3Y4PiS1HL2Zhw7bD3CbslmEGgfnnZojNkJtcLeBH
+BLa52/dSwNU4WWLubaYSiAmA9IUMX1/RpfpxOxd4Ykmhz97oFbUaDJFipIggx5sX
+ePAlkTdWnv+RWBxlJwMQ25oEHmRguNYf4Zr/Rxr9cS93Y+mdXIZaBEE0KS2iLRqa
+OiWBki9IMQU4phqPOBAaG7A+eP8PAgMBAAGjZjBkMB0GA1UdDgQWBBTh0YHlzlpf
+BKrS6badZrHF+qwshzAfBgNVHSMEGDAWgBTh0YHlzlpfBKrS6badZrHF+qwshzAS
+BgNVHRMBAf8ECDAGAQH/AgEEMA4GA1UdDwEB/wQEAwIBhjANBgkqhkiG9w0BAQsF
+AAOCAgEAALIY1wkilt/urfEVM5vKzr6utOeDWCUczmWX/RX4ljpRdgF+5fAIS4vH
+tmXkqpSCOVeWUrJV9QvZn6L227ZwuE15cWi8DCDal3Ue90WgAJJZMfTshN4OI8cq
+W9E4EG9wglbEtMnObHlms8F3CHmrw3k6KmUkWGoa+/ENmcVl68u/cMRl1JbW2bM+
+/3A+SAg2c6iPDlehczKx2oa95QW0SkPPWGuNA/CE8CpyANIhu9XFrj3RQ3EqeRcS
+AQQod1RNuHpfETLU/A2gMmvn/w/sx7TB3W5BPs6rprOA37tutPq9u6FTZOcG1Oqj
+C/B7yTqgI7rbyvox7DEXoX7rIiEqyNNUguTk/u3SZ4VXE2kmxdmSh3TQvybfbnXV
+4JbCZVaqiZraqc7oZMnRoWrXRG3ztbnbes/9qhRGI7PqXqeKJBztxRTEVj8ONs1d
+WN5szTwaPIvhkhO3CO5ErU2rVdUr89wKpNXbBODFKRtgxUT70YpmJ46VVaqdAhOZ
+D9EUUn4YaeLaS8AjSF/h7UkjOibNc4qVDiPP+rkehFWM66PVnP1Msh93tc+taIfC
+EYVMxjh8zNbFuoc7fzvvrFILLe7ifvEIUqSVIC/AzplM/Jxw7buXFeGP1qVCBEHq
+391d/9RAfaZ12zkwFsl+IKwE/OZxW8AHa9i1p4GO0YSNuczzEm4=
+-----END CERTIFICATE-----
+BERYL_FILE
+mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_diag.py" <<'BERYL_FILE'
 import fcntl
 import json
@@ -1633,6 +1801,7 @@ import sys
 import time
 from pathlib import Path
 import beryl as b
+import beryl_dns as doh
 
 def lock():
     f=(b.D/'diag.lock').open('a')
@@ -1667,11 +1836,15 @@ def state():
 def command(*args):
     return sp.run(args,capture_output=True,timeout=9,check=True,text=True).stdout
 
+def bank_ca(host):
+    if host not in ('www.sberbank.ru','www.tbank.ru'):return []
+    return ['--cacert',str(Path(__file__).with_name('beryl-bank.pem'))]
+
 def https(url,tunnel=False):
     host=urlsplit(url).hostname
     yt=tunnel and host in ('www.youtube.com','redirector.googlevideo.com')
     route=(youtube_proxy if yt else proxy) if tunnel else ['--noproxy','*']
-    raw=command('curl','-q','-4sS','--max-time','7',*route,'-o','/dev/null',
+    raw=command('curl','-q','-4sS','--max-time','7',*route,*bank_ca(host),'-o','/dev/null',
                 '-w','%{http_code} %{time_starttransfer} %{time_namelookup} %{time_appconnect}',url)
     code,first,dns_time,tls=raw.split()
     msg=f'HTTP {code} · {round(float(first)*1000)} мс'
@@ -1769,10 +1942,17 @@ def youtube_stream():
     return None,'Нет открытого видеопотока на странице. Проверьте воспроизведение в приложении.'
 
 def resolver():
+    answers=doh.txt('on.quad9.net')
+    if 'yes.quad9.net' not in answers:return None,'Quad9 не подтвердил обработку запроса'
+    if 'doh' not in doh.txt('proto.on.quad9.net'):return False,'Quad9 не подтвердил шифрование DNS'
     out=command('nslookup','-type=A','whoami.akamai.net','127.0.0.1')
-    ip=str(ipaddress.IPv4Address(re.search(r'Address(?: \d+)?:\s*([0-9.]+)',out.partition('Name:')[2])[1]))
-    if ip==b.read('ip-wan')['ip']: return False,'DNS раскрывает внешний IP роутера'
-    return None,'Видимый резолвер '+ip+' · принадлежность к VPN не подтверждена'
+    match=re.search(r'Address(?: \d+)?:\s*([0-9.]+)',out.partition('Name:')[2])
+    if not match:return None,'Quad9 DoH · не получен адрес резолвера'
+    ip=str(ipaddress.IPv4Address(match[1]))
+    try:wan=b.read('ip-wan')['ip']
+    except (OSError,ValueError,KeyError):return None,'Quad9 DoH · нет адреса WAN для сравнения'
+    if ip==wan:return False,'DNS раскрывает внешний IP роутера'
+    return True,'Quad9 подтвердил DNS over HTTPS · резолвер '+ip
 
 def video():
     raw=command('curl','-q','-fsS','-m','8',*proxy,'--max-filesize','131072','-r','0-65535','-o','/dev/null','-w','%{http_code} %{content_type} %{size_download}','https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4')
@@ -1796,9 +1976,18 @@ def reserve():
     return False,'Не найден доступный резерв среди первых двух кандидатов'
 
 def dnsroute():
-    paths=[command('ip','route','get',ip) for ip in ('9.9.9.9','149.112.112.112')]
-    devs=sorted(set(re.search(r' dev (\S+)',p)[1] for p in paths))
-    return None,'Маршрут Quad9 · '+', '.join(devs)+' · возможна видимость DNS у провайдера'
+    if not doh.CONF.exists():return False,'Защищённый DNS не запущен'
+    current=doh.CONF.read_text()
+    if current==doh.config(doh.DIRECT):return None,'Резервный DNS · Quad9 HTTPS напрямую'
+    if current!=doh.config(doh.VPN):return False,'Конфигурация DNS не совпадает'
+    if 'doh' not in doh.txt('proto.on.quad9.net',doh.VPN):return False,'Нет ответа Quad9 через VPN'
+    if 'doh' not in doh.txt('proto.on.quad9.net'):return None,'DNS роутера не подтвердил DoH'
+    listener=command('netstat','-lnpt')
+    owner=re.search(r'127\.0\.0\.1:15354\s+.*?LISTEN\s+(\d+)/dnscrypt',listener)
+    if not owner:return None,'Не подтверждён локальный DNS-прокси'
+    link=r'127\.0\.0\.1:10809\s+ESTABLISHED\s+'+owner[1]+'/dnscrypt'
+    if not re.search(link,command('netstat','-ntp')):return None,'Не подтверждено соединение DNS с Xray'
+    return True,'Quad9 DoH через Xray · имя сервера VPN через прямой DoH'
 
 def ipv6():
     t=command('nft','list','table','inet','beryl_vpn')
@@ -1807,10 +1996,14 @@ def ipv6():
     return ok,iface+(' · пересылка IPv6 запрещена' if ok else ' · нет блокировки IPv6')
 
 def dnsrules():
-    items=command('uci','get','dhcp.@dnsmasq[0].server').split()
-    yt=[v for v in items if '/youtube.com/' in v]
-    ok=len(set(items))==len(items) and len(yt)==2 and {v.split('/')[-1] for v in yt}=={'9.9.9.9','149.112.112.112'}
-    return ok,f'YouTube: {len(yt)} · повторов DNS: {len(items)-len(set(items))}'
+    items=sp.run(['uci','-q','get','dhcp.@dnsmasq[0].server'],capture_output=True,text=True,timeout=4).stdout.split()
+    dup=len(items)-len(set(items))
+    extra=[v for v in items if not v.startswith('/') or '/youtube.com/' in v]
+    if extra:return None,f'Дополнительные правила DNS: {len(extra)} · повторов: {dup}'
+    if not doh.CONF.exists():return False,'Нет правил DoH'
+    lines=doh.CONF.read_text().splitlines()
+    dup+=len(lines)-len(set(lines))
+    return not dup and 'no-resolv' in lines,f'Повторов DNS: {dup} · YouTube через общий DNS'
 
 def cpu():
     def read():
@@ -1876,7 +2069,7 @@ def custom(h):
     route=['--noproxy','*'] if direct else ['-x','socks5://127.0.0.1:10809','--noproxy','']
     msg=('Напрямую' if direct else 'VPN')+' · '+str(ip)
     try:
-        code=command('curl','-q','-4sS','-m','7',*route,'--resolve',f'{h}:443:{ip}','-o','/dev/null','-w','%{http_code}','https://'+h+'/')
+        code=command('curl','-q','-4sS','-m','7',*route,*bank_ca(h),'--resolve',f'{h}:443:{ip}','-o','/dev/null','-w','%{http_code}','https://'+h+'/')
         return verdict(int(code)),msg+' · HTTP '+code
     except sp.SubprocessError: return False,msg+' · нет ответа HTTPS'
 
@@ -3016,7 +3209,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.6-r1'
+logstep 'Начало установки 1.18.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
@@ -3041,10 +3234,8 @@ yt_servers=$(uci -q get "$yt_key" || :)
 yt_changed=0
 for yt_ip in 9.9.9.9 149.112.112.112; do
  case " $yt_servers " in
-  *" $yt_domains$yt_ip "*) continue ;;
+  *" $yt_domains$yt_ip "*) uci del_list "$yt_key=$yt_domains$yt_ip"; yt_changed=1 ;;
  esac
- uci add_list "$yt_key=$yt_domains$yt_ip"
- yt_changed=1
 done
 if [ "$yt_changed" = 1 ]; then
  uci commit dhcp
