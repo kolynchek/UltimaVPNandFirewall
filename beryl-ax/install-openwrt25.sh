@@ -213,7 +213,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.7.0-r1'
+version='2.8.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +258,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.7.0-r1
+pkgver = 2.8.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +272,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.7.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.8.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -924,8 +924,8 @@ try:
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
 threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
-import beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
-for work in (beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
+import beryl_schedule,beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
+for work in (beryl_schedule.worker,beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
     threading.Thread(target=work,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
@@ -2907,8 +2907,9 @@ def digest(x):
 def config():
     return dict(sites=sites.load(),groups=rules.groups(),profiles=read(P/'settings',{}).get('profiles',{}))
 
-RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule','exit','quality')
-REQUIRED={'quality26':'quality','preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
+RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule','exit','quality','vault')
+REQUIRED={key:'vault' for key in ('vaultList','vaultGet','vaultPut','vaultCommit')}
+REQUIRED.update({'quality26':'quality','preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'})
 
 def rights(a):
     if not a:return []
@@ -3062,6 +3063,9 @@ def execute(x,commit,pick=None,patch=None):
     op=x['op']
     if op in REQUIRED and REQUIRED[op] not in rights(read(ACCESS,{})):
         return dict(problem='Действие запрещено на принимающем роутере')
+    if REQUIRED.get(op)=='vault':
+        import beryl_vault
+        return beryl_vault.receive(x,digest(read(ACCESS,{})['hash']))
     if op=='quality26':return quality26(x['days'])
     if op=='status':return status()
     if op in ('restart','reboot'):return power(op,x['route'])
@@ -3116,7 +3120,7 @@ def tick(commit,pick=None,patch=None):
     try:
         if time.monotonic()>limit or read(ACCESS,{})!=key:raise ValueError()
         result=execute(x,commit,pick,patch)
-        if x['op'] in REQUIRED:audit(x['op']+(' · отказ' if 'problem' in result else ' · принято'),key['ip'])
+        if x['op'] in REQUIRED and x['op'] not in ('vaultPut','vaultGet','vaultList'):audit(x['op']+(' · отказ' if 'problem' in result else ' · принято'),key['ip'])
         out.put(result)
     except Exception:out.put(dict(problem='Проверьте параметры, каталоги серверов и доступность обновления'))
 
@@ -3193,6 +3197,12 @@ def action(x):
     op=x['op']
     nodes=read(NODES,{})
     import beryl_sync,beryl_exit
+    if op=='schedule28':
+        import beryl_schedule
+        return beryl_schedule.action(x)
+    if op=='vault28':
+        import beryl_vault
+        return beryl_vault.action(x)
     if op=='provider26':
         value=x['provider'].strip()
         if not re.fullmatch(r'[\w .()+-]{0,32}',value) or re.search(r'[a-zA-Z0-9_-]{28,}',value):raise ValueError()
@@ -4309,6 +4319,76 @@ def report():
 if __name__=='__main__':full(int(sys.argv[1]))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_schedule.py" <<'BERYL_FILE'
+"""One opt-in daily vault job per sender. The recipient never gets the password."""
+import time,secrets
+from beryl_devices import P,read,write
+from beryl_plus import guard
+import beryl_fleet as fleet
+
+CFG=P/'vault-schedule'
+LOG=P/'vault-run'
+
+def status():
+    c=read(CFG,{})
+    last=read(LOG,{})
+    message=''
+    if c and last.get('id')==c['id']:
+        message=last['at']+' · '+last['message']
+    if c and fleet.digest(read(fleet.NODES,{}).get(c['ip']))!=c['peerDigest']:
+        message='Связь с получателем изменилась. Отправка остановлена. Проверьте получателя и сохраните заново.'
+    return dict(enabled=bool(c),ip=c.get('ip',''),hour=c.get('hour',3),message=message)
+
+def action(x):
+    if x['kind']=='status':return status()
+    lock=guard('vault-day.lock',False)
+    if not lock:return dict(problem='Сейчас выполняется копирование')
+    with lock:
+        ip=x['ip']
+        if x['kind']=='disable':
+            if read(CFG,{}).get('ip')!=ip:return dict(problem='Получатель изменился')
+            CFG.unlink(missing_ok=True)
+        elif x['kind']=='save':
+            hour=x.get('hour')
+            password=x.get('password')
+            peer=read(fleet.NODES,{}).get(ip)
+            if (not peer or type(hour)!=int or not 0<=hour<24 or not isinstance(password,str)
+                or not 12<=len(password)<=256 or any(ch in password for ch in '\r\n\0')):
+                return dict(problem='Проверьте получателя, час и пароль длиной 12–256 символов')
+            if 'vault' not in fleet.call(peer,dict(op='status',ip=ip)).get('rights',[]):
+                return dict(problem='Получатель не разрешил резервные копии')
+            write(CFG,dict(ip=ip,hour=hour,password=password,peerDigest=fleet.digest(peer),id=secrets.token_hex(12)))
+        else:raise ValueError()
+        LOG.unlink(missing_ok=True)
+        return status()
+
+def tick():
+    if not CFG.exists() or time.time()<1700000000:return
+    lock=guard('vault-day.lock',False)
+    if not lock:return
+    with lock:
+        c=read(CFG,{})
+        now=time.localtime()
+        if not c or now.tm_hour<c['hour']:return
+        day=time.strftime('%Y-%m-%d',now)
+        last=read(LOG,{})
+        if last.get('id')==c['id'] and last.get('day','')>=day:return
+        if fleet.digest(read(fleet.NODES,{}).get(c['ip']))!=c['peerDigest']:return
+        record=dict(id=c['id'],day=day,at=time.strftime('%d.%m %H:%M',now),message='Запуск зарегистрирован, результат пока не подтверждён')
+        # Reserve today's slot before sending, even across a restart or lost reply.
+        write(LOG,record)
+        try:
+            ok=fleet.action(dict(op='vault28',kind='create',ip=c['ip'],password=c['password'],peerDigest=c['peerDigest'])).get('ok')
+        except Exception:ok=False
+        write(LOG,dict(record,message='Копия сохранена' if ok else 'Копия не подтверждена. Проверьте связь, место и права.'))
+
+def worker():
+    while True:
+        time.sleep(60)
+        try:tick()
+        except Exception:continue
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_sites.py" <<'BERYL_FILE'
 """Personal direct domains, shared across subscriptions."""
 import os,re,tempfile
@@ -5099,7 +5179,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.7.0-r1'
+VERSION='2.8.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -5275,6 +5355,130 @@ def main(action):
 if __name__=='__main__':
     try: main(sys.argv[1])
     except Exception: note('Ошибка проверки GitHub, подписи или резервной копии. Установка отменена.')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_vault.py" <<'BERYL_FILE'
+"""Encrypted, versioned storage on a paired peer. Only ciphertext crosses the link."""
+import base64,hashlib,re,secrets,shutil,time
+import beryl_archive as archive,beryl_fleet as fleet
+from beryl_devices import P,D,read,write
+from beryl_plus import guard
+
+LIMIT=1024*1024
+CHUNK=96000
+KEEP=3
+RESERVE=6*1024*1024
+
+def checksum(blob):
+    return hashlib.sha256(blob.encode('ascii')).hexdigest()
+
+def ident(v):
+    if not re.fullmatch('[a-f0-9]{64}',v):raise ValueError()
+    return v
+
+def versions(owner=None):
+    rows=[]
+    for path in (P/'vault28').glob('*'):
+        if not re.fullmatch('[a-f0-9]{64}',path.name):continue
+        row=read(path,{})
+        if owner is None or row.get('owner')==owner:
+            rows.append(dict(id=path.name,time=int(path.stat().st_mtime),size=len(row.get('blob',''))))
+    return sorted(rows,key=lambda r:(P/'vault28'/r['id']).stat().st_mtime_ns,reverse=True)
+
+def get(key,owner=None):
+    row=read(P/'vault28'/ident(key),{})
+    if owner is not None and row.get('owner')!=owner:raise ValueError()
+    blob=row['blob']
+    if not 0<len(blob)<=LIMIT or checksum(blob)!=key:raise ValueError()
+    return blob
+
+def receive(x,owner):
+    try:
+        with guard('vault-store.lock'):
+            if x['op']=='vaultList':return dict(ok=True,versions=versions(owner))
+            key=ident(x['id'])
+            if x['op']=='vaultGet':
+                offset=x['offset']
+                if type(offset)!=int or not 0<=offset<LIMIT:raise ValueError()
+                blob=get(key,owner)
+                return dict(ok=True,size=len(blob),chunk=blob[offset:offset+CHUNK])
+            stage=D/'vault-stage'
+            if x['op']=='vaultPut':
+                offset,chunk=x['offset'],x['chunk']
+                if type(offset)!=int or not 0<len(chunk)<=CHUNK or not re.fullmatch('[A-Za-z0-9+/=]+',chunk):raise ValueError()
+                if not 0<=offset<=LIMIT-len(chunk):raise ValueError()
+                if offset==0:write(stage,[owner,key,''])
+                who,k,blob=read(stage,[])
+                if who!=owner or k!=key or len(blob)!=offset:raise ValueError()
+                write(stage,[owner,key,blob+chunk])
+                return dict(ok=True)
+            if x['op']!='vaultCommit':raise ValueError()
+            who,k,blob=read(stage,[])
+            if who!=owner or k!=key or checksum(blob)!=key:raise ValueError()
+            if not 0<len(blob)<=LIMIT or not base64.b64decode(blob,validate=True).startswith(b'KVPN1'):raise ValueError()
+            folder=P/'vault28'
+            folder.mkdir(mode=0o700,exist_ok=True)
+            if (folder/key).exists():raise ValueError()
+            if shutil.disk_usage(P).free<RESERVE+len(blob)+65536:
+                return dict(problem='Недостаточно места для копии с резервом 6 МиБ')
+            old=versions(owner)
+            if len(versions())>=KEEP and len(old)<KEEP:
+                return dict(problem='Скачайте и удалите старые копии предыдущей связки на хранилище')
+            write(folder/key,dict(owner=owner,blob=blob))
+            if get(key,owner)!=blob:raise ValueError()
+            stage.unlink(missing_ok=True)
+            for row in old[KEEP-1:]:(folder/row['id']).unlink()
+            return dict(ok=True,versions=versions(owner))
+    except Exception:return dict(problem='Хранилище отклонило запрос')
+
+def action(x):
+    try:
+        kind=x['kind']
+        if kind in ('local','fetchLocal','deleteLocal'):
+            with guard('vault-store.lock'):
+                if kind=='local':return dict(ok=True,versions=versions())
+                if kind=='deleteLocal':
+                    (P/'vault28'/ident(x['id'])).unlink()
+                    return dict(ok=True,versions=versions())
+                blob=get(x['id'])
+            token=secrets.token_hex(16)
+            with guard('transfer.lock'):write(D/'transfer',[token,blob])
+            return dict(ok=True,token=token,size=len(blob))
+        node=read(fleet.NODES,{})[x['ip']]
+        if 'peerDigest' in x and x['peerDigest']!=fleet.digest(node):raise ValueError()
+        def ask(op,**fields):
+            if read(fleet.NODES,{}).get(x['ip'])!=node:raise ValueError()
+            result=fleet.call(node,dict(op=op,**fields))
+            if not result.get('ok'):
+                if op=='vaultCommit' and result.get('problem') in ('Скачайте и удалите старые копии предыдущей связки на хранилище','Недостаточно места для копии с резервом 6 МиБ'):return result
+                raise PermissionError()
+            return result
+        if kind=='list':return ask('vaultList')
+        password=x['password']
+        if kind=='create':
+            data=archive.snapshot()
+            blob=archive.pack(data,password)
+            if len(blob)>LIMIT:return dict(problem='Архив превышает 1 МиБ')
+            if archive.unpack(blob,password)!=data:raise ValueError()
+            key=checksum(blob)
+            for i in range(0,len(blob),CHUNK):
+                ask('vaultPut',id=key,offset=i,chunk=blob[i:i+CHUNK])
+            return ask('vaultCommit',id=key)
+        if kind not in ('verify','restore'):raise ValueError()
+        key=ident(x['id'])
+        blob=''
+        while True:
+            part=ask('vaultGet',id=key,offset=len(blob))
+            chunk=part['chunk']
+            if not len(blob)<part['size']<=LIMIT or len(chunk)!=min(CHUNK,part['size']-len(blob)):raise ValueError()
+            blob+=chunk
+            if len(blob)==part['size']:break
+        if checksum(blob)!=key:raise ValueError()
+        token=secrets.token_hex(16)
+        with guard('transfer.lock'):write(D/'transfer',[token,blob])
+        return archive.action(kind,dict(token=token,password=password))
+    except PermissionError:return dict(problem='Проверьте право хранения, место и версию соседа')
+    except Exception:return dict(problem='Проверьте подключение, пароль и целостность архива')
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_vendor.py" <<'BERYL_FILE'
@@ -18104,7 +18308,7 @@ return view.extend({
   }},label);
   const board23=E('div',{style:'overflow-x:auto;margin:12px 0'}),stamp23=E('small'),names23=new Map();
   let active23=false,timer23,serial23=0;
-  const keys23={quality:'История качества',exit:'Резервный выход TCP через мой VPN',schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
+  const keys23={vault:'Хранение копий',quality:'История качества',exit:'Резервный выход TCP через мой VPN',schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
   const fields24={sites:'Личный белый список',groups:'Группы маршрутизации',profiles:'Подписки · только добавление',reserve:'Авторезерв и переход между подписками',dns:'Повторы проверки DNS',protection:'Защита VPN'};
   const names24=keys=>keys.map(k=>fields24[k]).join(', ');
   function sync24(card,ip,r,a){
@@ -18147,6 +18351,80 @@ return view.extend({
     await requestFleet({op:'undo24',ip,id:r.undo});await loadFleet();fleetNote.textContent='Предыдущие настройки восстановлены.';
    }));
   }
+  const peer28=E('select',{'aria-label':'Хранилище копий',style:'max-width:100%'}),
+   pass28=E('input',{type:'password',autocomplete:'new-password',placeholder:'Пароль от 12 до 256 символов','aria-label':'Пароль копии'}),
+   hour28=E('input',{type:'number',min:0,max:23,value:3,style:'width:5em','aria-label':'Час копирования'}),
+   versions28=E('div'),note28=E('p',{'aria-live':'polite'}),plan28=E('p'),controls28=E('div');
+  function resetVault28(){
+   pass28.value='';versions28.replaceChildren();note28.textContent='';plan28.textContent='';
+   controls28.hidden=!peer28.value;
+  }
+  peer28.onchange=resetVault28;
+  function peers28(nodes){
+   const old=peer28.value;
+   peer28.replaceChildren(new Option('На этом роутере',''));
+   for(const ip of nodes)peer28.add(new Option((names23.get(ip)||'Сосед')+' · '+ip,ip));
+   peer28.value=nodes.includes(old)?old:'';
+   if(peer28.value!==old)resetVault28();
+   controls28.hidden=!peer28.value;
+  }
+  function showPlan28(r){
+   plan28.textContent=(r.enabled?'Ежедневно в '+r.hour+':00 · '+(r.ip||peer28.value):'Расписание выключено')+' · '+(r.message||'');
+   if(r.enabled)hour28.value=r.hour;
+  }
+  function showVersions28(ip,rows){
+   versions28.replaceChildren();
+   if(!rows.length)versions28.append(E('p',{},'Сохранённых версий нет.'));
+   for(const v of rows){
+    const stamp=new Date(v.time*1000).toLocaleString();
+    const row=E('div',{style:group},[E('strong',{},stamp+' · '+Math.ceil(v.size/1024)+' КиБ')]);
+    if(ip)row.append(btn23('Проверить копию',()=>runVault28('verify',v.id,stamp)),btn23('Восстановить здесь',()=>runVault28('restore',v.id,stamp)));
+    else row.append(btn23('Скачать .kvpn',()=>runVault28('fetchLocal',v.id,stamp)),btn23('Удалить копию',()=>runVault28('deleteLocal',v.id,stamp)));
+    versions28.append(row);
+   }
+  }
+  async function runVault28(kind,id,stamp){
+   if(fleetBusy){note28.textContent='Дождитесь завершения текущей операции.';return}
+   const ip=peer28.value,needs=['verify','restore','create','save'].includes(kind),password=needs?pass28.value:'',hour=Number(hour28.value);
+   if(needs&&(Array.from(password).length<12||Array.from(password).length>256)){note28.textContent='Введите пароль от 12 до 256 символов.';return}
+   if(kind==='deleteLocal'&&(ip||!confirm('Безвозвратно удалить копию от '+stamp+' с этого роутера? Сначала скачайте файл.')))return;
+   if(kind==='save'&&(!hour28.value||!Number.isInteger(hour)||hour<0||hour>23)){note28.textContent='Введите час от 0 до 23.';return}
+   if(kind==='restore'&&!confirm('Заменить настройки VPN, подписки, правила и статистику этого роутера копией от '+stamp+' с '+ip+'? VPN перезапустится.'))return;
+   if(kind==='save'&&!confirm('Заменить ежедневное расписание этого роутера? Пароль сохранится здесь в файле с доступом root. Хранилище · '+ip))return;
+   if(kind==='create'&&!confirm('Сохранить копию на '+ip+'? При наличии трёх версий самая старая будет удалена.'))return;
+   fleetBusy=true;peer28.disabled=pass28.disabled=hour28.disabled=true;note28.textContent='Выполняется…';
+   try{
+    if(kind==='list'&&ip)showPlan28(await requestFleet({op:'schedule28',ip,kind:'status'}));
+    if(kind==='save'||kind==='disable'){
+     showPlan28(await requestFleet({op:'schedule28',ip,kind,...(kind==='save'?{password,hour}:{})}));
+     note28.textContent='Расписание обновлено.';return;
+    }
+    const r=await requestFleet({op:'vault28',kind:!ip&&kind==='list'?'local':kind,...(ip?{ip}:{}),...(id?{id}:{}),...(needs?{password}:{})});
+    if(kind==='fetchLocal'){
+     const {token,size}=r;
+     if(!token||!Number.isInteger(size)||size<=0||size>8388608)throw Error();
+     let blob='';
+     while(blob.length<size){const {chunk}=await api23('read',{token,offset:blob.length});if(!chunk)throw Error();blob+=chunk}
+     if(blob.length!==size)throw Error();
+     const link=document.createElement('a');link.download='Kolynchek-'+id+'.kvpn';
+     link.href=URL.createObjectURL(new Blob([blob],{type:'application/octet-stream'}));link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+     note28.textContent='Импортируйте файл на новом роутере в разделе «Настройки → Резервная копия».';return;
+    }
+    if(r.versions)showVersions28(ip,r.versions);
+    if(kind==='verify'||kind==='restore')note28.textContent=(kind==='verify'?'Копия проверена без изменений':'Импорт запущен. Обновите страницу через минуту')+' · Подписок '+r.count+' · Дней '+r.days;
+    else note28.textContent=kind==='deleteLocal'?'Копия удалена.':kind==='create'?'Копия сохранена.':'Список обновлён.';
+   }catch(e){note28.textContent=e.message||'Операция не завершена. Проверьте пароль, права и связь с роутером.'}
+   finally{fleetBusy=false;peer28.disabled=pass28.disabled=hour28.disabled=false;pass28.value=''}
+  }
+  controls28.hidden=true;
+  controls28.append(E('div',{style:group},[pass28,btn23('Создать копию',()=>runVault28('create'))]),
+   E('p',{},'Один адресат для ежедневных копий. Час по времени отправителя. Пароль расписания хранится на отправителе с доступом root.'),
+   E('div',{style:group},[hour28,btn23('Сохранить расписание копий',()=>runVault28('save')),btn23('Отключить расписание копий',()=>runVault28('disable'))]),plan28);
+  const vault28=E('details',{style:box23},[E('summary',{style:'cursor:pointer;font-weight:bold'},'Зашифрованные копии между роутерами'),
+   E('p',{},'На принимающем роутере разрешите «Хранение копий». Для взаимных копий настройте каждое направление отдельно. Хранилище оставляет три последние версии. Сохраните пароль отдельно и используйте HTTPS или Tailscale.'),
+   E('p',{},'Выберите соседний роутер для отправки или восстановления. Для переноса на новое устройство выберите «На этом роутере» на стороне хранилища и скачайте файл.'),
+   E('div',{style:group},[peer28,btn23('Показать версии',()=>runVault28('list'))]),controls28,note28,versions28]);
+  vault28.ontoggle=()=>{if(!vault28.open)pass28.value=''};
   const view26=E('div',{style:'overflow-x:auto','aria-live':'polite'}),days26=E('select',{'aria-label':'Период качества'});
   for(const [d,n] of [[1,'Сегодня'],[7,'7 дней'],[30,'30 дней']])days26.add(new Option(n,String(d),false,d===7));
   days26.onchange=()=>view26.replaceChildren();
@@ -18321,7 +18599,7 @@ return view.extend({
    ++serial23;clearTimeout(timer23);schedule23();
    const a=await requestFleet({op:'list'});
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Входящее управление выключено');
-   permissions23(a);
+   permissions23(a);peers28(a.nodes);
    fleetRows.replaceChildren();fleetTargets=[];
    const rows=[];
    for(const ip of ['',...a.nodes]){
@@ -18400,7 +18678,7 @@ return view.extend({
   fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
-   quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
+   vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
    E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
@@ -18426,7 +18704,7 @@ return view.extend({
   function selectTab(index){
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
-   active23=pages[index][0]==='Роутеры';if(!active23){++serial23;clearTimeout(timer23)}
+   active23=pages[index][0]==='Роутеры';if(!active23){pass28.value="";++serial23;clearTimeout(timer23)}
    if(active23&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
    else{secret.value='';secret.style.display='none'}
    tsActive=pages[index][0]==='Tailscale';
@@ -18483,7 +18761,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.7.0-r1'
+logstep 'Начало установки 2.8.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
