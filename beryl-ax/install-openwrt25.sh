@@ -213,7 +213,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.8.0-r1'
+version='2.9.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +258,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.8.0-r1
+pkgver = 2.9.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +272,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.8.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.9.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -3118,8 +3118,14 @@ def tick(commit,pick=None,patch=None):
     try:x,key,out,limit=jobs.get_nowait()
     except queue.Empty:return
     try:
-        if time.monotonic()>limit or read(ACCESS,{})!=key:raise ValueError()
-        result=execute(x,commit,pick,patch)
+        import beryl_roles as roles
+        if time.monotonic()>limit or roles.lookup(key['ip'])!=key:raise ValueError()
+        if 'role' in key:
+            with roles.lock():
+                if roles.lookup(key['ip'])!=key:raise ValueError()
+                result=roles.limited(key,x)
+        else:result=execute(x,commit,pick,patch)
+        if 'role' in key or x['op'] not in ('vaultPut','vaultGet'):roles.record(key,x['op'],'Отказ' if 'problem' in result else 'Принято')
         if x['op'] in REQUIRED and x['op'] not in ('vaultPut','vaultGet','vaultList'):audit(x['op']+(' · отказ' if 'problem' in result else ' · принято'),key['ip'])
         out.put(result)
     except Exception:out.put(dict(problem='Проверьте параметры, каталоги серверов и доступность обновления'))
@@ -3141,8 +3147,9 @@ def tunnel(s):
 def worker():
     while True:
         try:
+            import beryl_roles as roles
             a=read(ACCESS,{})
-            if a:
+            if a or any(map(roles.active,roles.members())):
                 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx.load_cert_chain(P/'cert',P/'key')
                 addr=own()
@@ -3152,14 +3159,15 @@ def worker():
                     listener.bind((addr,PORT))
                     listener.listen(3)
                     listener.settimeout(4)
-                    while a==read(ACCESS,{}):
+                    while a==read(ACCESS,{}) and (a or any(map(roles.active,roles.members()))):
                         try:conn,peer=listener.accept()
                         except socket.timeout:
                             if own()!=addr:break
                             continue
                         import beryl_exit
-                        if peer[0]!=a['ip']:conn.close();continue
-                        beryl_exit.spawn(conn,handle_peer,ctx,a)
+                        member=roles.lookup(peer[0])
+                        if not member:conn.close();continue
+                        beryl_exit.spawn(conn,handle_peer,ctx,member)
         except Exception:pass
         time.sleep(3)
 
@@ -3168,8 +3176,11 @@ def handle_peer(conn,ctx,a):
     conn.settimeout(4)
     with ctx.wrap_socket(conn,server_side=True) as s:
         x=receive(s)
-        if a!=read(ACCESS,{}) or not hmac.compare_digest(digest(x.pop('token')),a['hash']):return
-        if x.get('op')=='exit25':return beryl_exit.serve(s,a)
+        import beryl_roles as roles
+        if a!=roles.lookup(a["ip"]) or not hmac.compare_digest(digest(x.pop('token')),a['hash']):return
+        if x.get('op')=='exit25' and 'role' not in a:
+            roles.record(a,'exit25','Запрос')
+            return beryl_exit.serve(s,a)
         out=queue.Queue()
         jobs.put_nowait((x,a,out,time.monotonic()+3))
         transfer(s,out.get(timeout=4))
@@ -3197,6 +3208,9 @@ def action(x):
     op=x['op']
     nodes=read(NODES,{})
     import beryl_sync,beryl_exit
+    if op=='roles29':
+        import beryl_roles
+        return beryl_roles.action(x)
     if op=='schedule28':
         import beryl_schedule
         return beryl_schedule.action(x)
@@ -3217,7 +3231,11 @@ def action(x):
         pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert((P/'cert').read_text())).hexdigest()
         addr=own()
         if addr==ip(x['ip']):raise ValueError()
-        write(ACCESS,dict(ip=x['ip'],hash=digest(token),rights=[]))
+        import beryl_roles as roles
+        with roles.lock():
+            if any(m['ip']==x['ip'] and roles.active(m) for m in roles.members()):return dict(problem='Сначала отзовите дополнительный доступ')
+            write(ACCESS,dict(ip=x['ip'],hash=digest(token),rights=[]))
+        roles.record({},'grant','Выдан')
         return dict(code=' '.join((addr,pin,token)))
     if op=='rename':
         name=x['alias'].strip()
@@ -3229,18 +3247,24 @@ def action(x):
         if result.get('ok'):audit(x['kind'],'LuCI')
         return result
     elif op in ('rights','control'):
-        access=read(ACCESS,{})
-        if not access or access['ip']!=x['owner']:raise ValueError()
-        if op=='rights':
-            values=x['rights']
-            if not isinstance(values,list) or not set(values)<=set(RIGHTS) or x['revision']!=digest(access):raise ValueError()
-        else:
-            if type(x['allow']) is not bool:raise ValueError()
-            values=[k for k in rights(access) if k not in ('clients','pick')]+(['clients','pick'] if x['allow'] else [])
-        access.pop('control',None)
-        write(ACCESS,dict(access,rights=values))
+        import beryl_roles
+        with beryl_roles.lock():
+            access=read(ACCESS,{})
+            if not access or access['ip']!=x['owner']:raise ValueError()
+            if op=='rights':
+                values=x['rights']
+                if not isinstance(values,list) or not set(values)<=set(RIGHTS) or x['revision']!=digest(access):raise ValueError()
+            else:
+                if type(x['allow']) is not bool:raise ValueError()
+                values=[k for k in rights(access) if k not in ('clients','pick')]+(['clients','pick'] if x['allow'] else [])
+            access.pop('control',None)
+            write(ACCESS,dict(access,rights=values))
+        beryl_roles.record({},op,'Изменены')
         audit('Права изменены',access['ip'])
-    elif op=='revoke':ACCESS.unlink(missing_ok=True)
+    elif op=='revoke':
+        import beryl_roles
+        with beryl_roles.lock():ACCESS.unlink(missing_ok=True)
+        beryl_roles.record({},op,'Отозван')
     elif op=='add':
         addr,pin,token=x['code'].split()
         if ip(addr)==own() or not all(re.fullmatch('[a-f0-9]{64}',v) for v in (pin,token)):raise ValueError()
@@ -4179,6 +4203,122 @@ def action(op,x):
         import beryl_archive
         return beryl_archive.action(op,x)
     return {'ok':True}
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_roles.py" <<'BERYL_FILE'
+"""Additional pinned-TLS controllers. Only local administration issues grants."""
+import time,os,re,ssl,hashlib,secrets,fcntl
+from pathlib import Path
+from contextlib import contextmanager
+import beryl_fleet as f
+ROLES={'viewer':[], 'support':['diagnose'], 'operator':['diagnose','restart']}
+
+@contextmanager
+def lock():
+    with (f.D/'roles29.lock').open('a') as fd:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        yield
+
+def boot():
+    if os.uname().sysname=='Linux':
+        try:return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        except OSError:return ''
+    with (f.D/'roles29-boot').open('a+') as fd:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        fd.seek(0)
+        value=fd.read()
+        if not value:
+            value=secrets.token_hex(16)
+            fd.write(value)
+        return value
+
+def members():
+    return f.read(f.P/'roles29',[])
+
+def active(m):
+    if not m['expires']:return True
+    return (m['start']<=time.time()<m['expires'] and time.monotonic()<m['until']
+            and m['boot'] and boot()==m['boot'])
+
+def lookup(ip):
+    a=f.read(f.ACCESS,{})
+    if a and a.get('ip')==ip:return a
+    return next((m for m in members() if m['ip']==ip and active(m)),None)
+
+def record(m,op,result):
+    try:_record(m,op,result)
+    except Exception:pass
+
+def _record(m,op,result):
+    if not f.D.exists():return
+    path=f.D/'roles29-log'
+    if op not in ('status','diagnose','progress','restart','grant','revoke','rights','control','exit25','detail',*f.REQUIRED):op='other'
+    # Never include arguments, addresses, tokens or server responses.
+    row=dict(time=int(time.time()),name=m.get('name','Основной роутер'),action=op,result=result,id=m.get('id','primary'))
+    with (f.D/'roles29-audit.lock').open('a') as fd:
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        rows=f.read(path,[])
+        if op in ('progress','status') and any(all(x[k]==row[k] for k in ('id','action','result')) and 0<=row['time']-x['time']<300 for x in rows):return
+        f.write(path,[row]+rows[:99])
+
+def action(x):
+    try:
+        with lock():
+            rows=members()
+            reply={}
+            if x['kind']=='grant':
+                ip=f.ip(x['ip'])
+                addr=f.own()
+                name=x['name'].strip()
+                role=x['role']
+                minutes=x['minutes']
+                if not re.fullmatch('[а-яА-ЯёЁa-zA-Z0-9 _-]{1,32}',name) or name=='Основной роутер':raise ValueError()
+                if role not in ROLES or type(minutes)!=int or minutes not in (0,15,60,240,1440) or (not minutes and role=='support'):raise ValueError()
+                if addr==ip or lookup(ip) or any(m['name'].casefold()==name.casefold() and active(m) for m in rows):
+                    return dict(problem='Адрес или имя уже используется')
+                rows=[m for m in rows if active(m)]
+                if len(rows)>=12:return dict(problem='Достигнут предел 12 участников')
+                now=int(time.time())
+                if now<1700000000:raise ValueError()
+                token=secrets.token_hex(32)
+                pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert((f.P/'cert').read_text())).hexdigest()
+                m=dict(id=secrets.token_hex(8),ip=ip,name=name,role=role,rights=ROLES[role],hash=f.digest(token),
+                       expires=now+minutes*60 if minutes else 0,start=now,until=time.monotonic()+minutes*60,boot=boot() if minutes else '')
+                if minutes and not m['boot']:raise ValueError()
+                f.write(f.P/'roles29',rows+[m])
+                reply['code']=' '.join((addr,pin,token))
+                record(m,'grant','Выдан')
+            elif x['kind']=='revoke':
+                m=next(m for m in rows if m['id']==x['id'])
+                f.write(f.P/'roles29',[r for r in rows if r!=m])
+                record(m,'revoke','Отозван')
+            elif x['kind']!='list':raise ValueError()
+            reply['members']=[dict({k:m[k] for k in ('ip','name','role','id','expires')},expired=not active(m)) for m in members()]
+            reply['audit']=f.read(f.D/'roles29-log',[])
+            return reply
+    except Exception:return dict(problem='Проверьте адрес Tailscale, имя, роль и срок доступа')
+
+def limited(m,x):
+    op=x.get('op')
+    allowed=ROLES[m['role']]
+    if op=='status':
+        st=f.read(f.D/'status',{})
+        cfg=f.read(f.P/'settings',{})
+        result=dict(restricted=True,role=m['role'],rights=allowed,enabled=bool(cfg.get('enabled')),
+                    ready=bool(st.get('ready') and (f.D/'armed').exists() and (f.D/'active.json').exists()),
+                    switching=bool(f.read(f.D/'handover',{}).get('busy')),update=dict(version=f.upd.VERSION))
+        if 'restart' in allowed:result['route']=f.overview()['route']
+        return result
+    if op=='progress' and 'diagnose' in allowed:
+        d=f.diagnostic()
+        if not d:return dict(diag={})
+        return dict(diag=dict(running=d['running'],mode=d['mode'],time=d['time'],error=d['error'],rows=[[str(i+1),r[1]] for i,r in enumerate(d['rows'])]))
+    if op=='restart' and 'restart' in allowed:return f.power(op,x['route'])
+    if op=='diagnose' and 'diagnose' in allowed and x.get('mode') in ('network','quick'):
+        import beryl_diag
+        if not f.upd.status()['busy'] and not f.overview()['switching'] and beryl_diag.start(x['mode']):return dict(ok=True)
+        return dict(problem='Узел занят')
+    return dict(problem='Нет разрешения для этой роли')
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_safety.py" <<'BERYL_FILE'
@@ -5179,7 +5319,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.8.0-r1'
+VERSION='2.9.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -18491,6 +18631,63 @@ return view.extend({
      await requestFleet({op:'rights',rights,owner:a.owner,revision:a.accessRevision});await loadFleet();
     }));
   }
+  const roleLabels29={viewer:'Наблюдатель',support:'Поддержка',operator:'Оператор'};
+  const person29=E('input',{placeholder:'Имя пользователя','aria-label':'Имя пользователя',maxlength:32}),
+   address29=E('input',{placeholder:'Tailscale IPv4','aria-label':'Tailscale IPv4 пользователя'}),
+   role29=E('select',{'aria-label':'Роль пользователя'}),duration29=E('select',{'aria-label':'Срок доступа'}),
+   users29=E('div'),logs29=E('div',{style:'max-height:18em;overflow:auto'}),
+   message29=E('p',{'aria-live':'polite'}),code29=E('textarea',{readonly:'readonly','aria-label':'Персональный код',style:'width:100%'}),
+   codeBox29=E('div',{},[E('p',{},'Передайте код лично через защищённый канал. На другом роутере вставьте его в «Добавить управляемый роутер». Код скроется через минуту.'),code29,btn23('Скрыть код',()=>clear29())]);
+  let timer29,busy29=false;
+  function clear29(){clearTimeout(timer29);code29.value='';codeBox29.hidden=true}
+  clear29();
+  for(const [id,title] of Object.entries(roleLabels29))role29.add(new Option(title,id));
+  for(const [id,title] of [[15,'15 минут'],[60,'1 час'],[240,'4 часа'],[1440,'24 часа'],[0,'Без срока']])duration29.add(new Option(title,String(id)));
+  role29.onchange=()=>{
+   duration29.options[4].disabled=role29.value==='support';
+   if(role29.value==='support'&&duration29.value==='0')duration29.value='15';
+  };
+  const stamp29=value=>new Date(value*1000).toLocaleString();
+  async function roles29(kind,member){
+   if(busy29)return;
+   const args={op:'roles29',kind};
+   if(kind==='grant'){
+    Object.assign(args,{ip:address29.value.trim(),name:person29.value.trim(),role:role29.value,minutes:Number(duration29.value)});
+    if(!args.ip||!args.name){message29.textContent='Укажите имя и адрес Tailscale.';return}
+    if(!confirm('Выдать доступ пользователю '+args.name+' ('+args.ip+')? '+roleLabels29[args.role]+' · '+duration29.options[duration29.selectedIndex].text))return;
+   }
+   if(kind==='revoke'){
+    if(!confirm('Отозвать доступ у '+member.name+' ('+member.ip+')?'))return;
+    args.id=member.id;
+   }
+   busy29=true;clear29();message29.textContent='Выполняется…';
+   try{
+    const r=await requestFleet(args);
+    users29.replaceChildren();logs29.replaceChildren();
+    if(!r.members.length)users29.append(E('p',{},'Дополнительных пользователей нет.'));
+    for(const m of r.members){
+     const expiry=m.expired?'Доступ истёк':m.expires?'До '+stamp29(m.expires):'Без срока';
+     users29.append(E('div',{style:group},[E('strong',{},m.name+' · '+m.id.slice(0,6)),E('span',{},[m.ip,roleLabels29[m.role],expiry].join(' · ')),btn23('Отозвать доступ',()=>roles29('revoke',m))]));
+    }
+    const actions={rights:'Права',control:'Управление',detail:'Подробности',exit25:'Резервный выход',vaultList:'Список копий',vaultCommit:'Сохранение копии',quality26:'Качество серверов',preview24:'Предпросмотр',apply24:'Применение настроек',auto24:'Автосинхронизация',undo24:'Отмена синхронизации',pick:'Выбор сервера',sync:'Синхронизация',check:'Проверка обновлений',install:'Установка обновления',rollback:'Откат',reboot:'Перезагрузка',other:'Другой запрос',grant:'Выдача доступа',revoke:'Отзыв доступа',status:'Сводка',progress:'Результаты диагностики',diagnose:'Запуск диагностики',restart:'Перезапуск VPN'};
+    for(const e of r.audit)logs29.append(E('p',{},[stamp29(e.time),e.name+(e.id&&e.id!=='primary'?' · '+e.id.slice(0,6):''),actions[e.action]||'Другой запрос',e.result].join(' · ')));
+    if(!r.audit.length)logs29.append(E('p',{},'Событий пока нет.'));
+    message29.textContent=kind==='grant'?'Доступ выдан.':kind==='revoke'?'Доступ отозван.':'Данные обновлены.';
+    if(kind==='grant'&&r.code&&active23&&rolesPanel29.open){
+     code29.value=r.code;codeBox29.hidden=false;timer29=setTimeout(clear29,60000);
+     person29.value=address29.value='';
+    }
+   }catch(e){message29.textContent=e.message||'Проверьте адрес, роль и срок доступа.'}
+   finally{busy29=false}
+  }
+  const rolesPanel29=E('details',{style:box23},[
+   E('summary',{style:'cursor:pointer;font-weight:bold'},'Пользователи и журнал доступа'),
+   E('p',{},'Каждый пользователь подключается со своего роутера с отдельным адресом Tailscale. Основная связь сохраняется. Временный доступ прекращается при перезагрузке.'),
+   E('p',{},'Наблюдатель видит состояние VPN. Поддержка также запускает диагностику и всегда ограничена по времени. Оператор дополнительно может перезапустить VPN.'),
+   E('div',{style:group},[person29,address29,role29,duration29,btn23('Выдать персональный код',()=>roles29('grant'))]),
+   message29,codeBox29,users29,btn23('Обновить пользователей и журнал',()=>roles29('list')),
+   E('h4',{},'Журнал доступа'),E('small',{},'До 100 событий в памяти роутера. Повторы запросов сводки и результатов объединяются за 5 минут.'),logs29]);
+  rolesPanel29.ontoggle=()=>{if(rolesPanel29.open)roles29('list');else clear29()};
   function boardRender23(rows){
    const table=E('table',{style:'width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:left'});
    const line=(items,head=false)=>{
@@ -18516,10 +18713,10 @@ return view.extend({
      }));
     }
     const percent=n=>n==null?'—':n+'%';
-    line([stack(who,ip&&r.alias?ip:'OpenWrt '+r.release,r.update.version),
+    line([stack(who,r.restricted?roleLabels29[r.role]:ip&&r.alias?ip:'OpenWrt '+r.release,r.update.version),
      stack(r.switching?'Переключение…':!r.enabled?'Выключен':r.ready?r.server||'Работает':'Не готов',r.profile||'—'),
      allowed('addresses')?stack(displayIP(r.wan_ip),!r.enabled?'Выключен':displayIP(r.vpn_ip)):'Скрыты',
-     stack([r.cpu,r.ram,r.flash].map(percent).join(' / '),Math.floor(r.uptime/3600)+' ч '+Math.floor(r.uptime/60)%60+' мин'),String(r.online??'—'),tools]);
+     r.restricted?'—':stack([r.cpu,r.ram,r.flash].map(percent).join(' / '),Math.floor(r.uptime/3600)+' ч '+Math.floor(r.uptime/60)%60+' мин'),String(r.online??'—'),tools]);
    }
    board23.replaceChildren(table);
    stamp23.textContent='Сводка на '+new Date().toLocaleTimeString()+' · автообновление каждые 30 с';
@@ -18543,15 +18740,15 @@ return view.extend({
    },30000);
   }
   function total23(rows){
-   const ok=rows.map(v=>v[1]).filter(Boolean),sum=k=>trafficFleet(ok.reduce((s,r)=>s+r.usage[k],0));
-   fleetTotal.textContent='Доступно '+ok.length+' из '+rows.length+' · до 365 дней · VPN '+sum('vpn')+' · напрямую '+sum('direct');
+   const ok=rows.map(v=>v[1]).filter(Boolean),sum=k=>trafficFleet(ok.reduce((s,r)=>s+(r.usage?.[k]||0),0));
+   fleetTotal.textContent='Доступно '+ok.length+' из '+rows.length+(ok.some(r=>r.restricted)?' · трафик только доступных сводок':'')+' · до 365 дней · VPN '+sum('vpn')+' · напрямую '+sum('direct');
   }
   const access22=E('div');
   function center22(card,ip,r){
-   if(!(r.center>=22)){card.append(E('p',{},'Для управления обновите узел до 2.2.0'));return}
+   if(!r.restricted&&!(r.center>=22)){card.append(E('p',{},'Для управления обновите узел до 2.2.0'));return}
    const status=E('p'),box=E('div'),tools=E('div',{style:group});
    const show=s=>status.textContent=[s.model,'OpenWrt '+s.release,'В сети '+Math.floor(s.uptime/3600)+' ч '+Math.floor(s.uptime/60)%60+' мин',s.profile,s.server,s.switching?'Переключение…':r.ready?'VPN работает':'VPN не готов','Авторезерв '+(s.auto?'вкл':'выкл')].filter(Boolean).join(' · ');
-   show(r);card.append(status,tools,box);
+   if(r.restricted)status.textContent=roleLabels29[r.role];else show(r);card.append(status,tools,box);
    if(!ip){tools.append(shortcut('Серверы',1),shortcut('Устройства',5),shortcut('Диагностика',4));return}
    const result=E('div');card.append(result);
    let timer;
@@ -18569,7 +18766,9 @@ return view.extend({
      catch(e){result.textContent='Связь прервана. Откройте управление заново.'}
     },5000);
    }
-   tools.append(fleetButton('Управление',async()=>{
+   if(r.restricted){
+    if(r.rights?.includes('diagnose'))tools.append(fleetButton('Результат диагностики',async()=>render((await requestFleet({op:'progress',ip})).diag)));
+   }else tools.append(fleetButton('Управление',async()=>{
     const s=await requestFleet({op:'detail',ip});show(s);render(s.diag);
     box.replaceChildren(E('p',{},'Устройств в сети · '+s.online));
     if(s.clients){
@@ -18598,7 +18797,7 @@ return view.extend({
   async function loadFleet(){
    ++serial23;clearTimeout(timer23);schedule23();
    const a=await requestFleet({op:'list'});
-   fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Входящее управление выключено');
+   fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Основной контроллер не назначен');
    permissions23(a);peers28(a.nodes);
    fleetRows.replaceChildren();fleetTargets=[];
    const rows=[];
@@ -18612,6 +18811,10 @@ return view.extend({
     catch(e){rows.push([ip,null]);card.append(E('strong',{},ip+' · нет связи'),buttons);if(a.plans[ip])sync24(card,ip,null,a);continue}
     const u=r.update,c=r.counts;
     rows.push([ip,r]);
+    if(r.restricted){
+     card.append(E('strong',{},ip+' · '+u.version));
+     center22(card,ip,r);card.append(buttons);continue;
+    }
     card.append(E('strong',{},(ip||'Этот роутер')+' · '+u.version),E('p',{},r.message),
      E('p',{},'VPN '+trafficFleet(r.usage.vpn)+' · напрямую '+trafficFleet(r.usage.direct)+' · доменов '+c.sites+' · подписок '+c.profiles+' · групп '+c.groups));
     center22(card,ip,r);
@@ -18678,7 +18881,7 @@ return view.extend({
   fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
-   vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
+   rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
    E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
@@ -18704,7 +18907,7 @@ return view.extend({
   function selectTab(index){
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
-   active23=pages[index][0]==='Роутеры';if(!active23){pass28.value="";++serial23;clearTimeout(timer23)}
+   active23=pages[index][0]==='Роутеры';if(!active23){clear29();pass28.value="";++serial23;clearTimeout(timer23)}
    if(active23&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
    else{secret.value='';secret.style.display='none'}
    tsActive=pages[index][0]==='Tailscale';
@@ -18761,7 +18964,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.8.0-r1'
+logstep 'Начало установки 2.9.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
