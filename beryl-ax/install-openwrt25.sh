@@ -111,12 +111,12 @@ def build(name,tree,deps):
             meta=tar.gettarinfo(str(f),str(f.relative_to(root)))
             meta.uid=meta.gid=0
             meta.uname=meta.gname='root'
-            meta.mode=0o755 if f.name in ['beryl','beryl-fw','beryl-doh'] and f.suffix=='' else 0o644
+            meta.mode=0o755 if f.name in ['beryl','beryl-fw','beryl-doh','beryl-guard'] and f.suffix=='' else 0o644
             meta.pax_headers={'APK-TOOLS.checksum.SHA1':hashlib.sha1(f.read_bytes()).hexdigest()}
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.25.0-r1
+pkgver = 1.26.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +130,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.25.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.26.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -173,6 +173,18 @@ stop_service() {
  fi
 }
 BERYL_FILE
+mkdir -p "$W/root/etc/init.d"
+cat > "$W/root/etc/init.d/beryl-guard" <<'BERYL_FILE'
+#!/bin/sh /etc/rc.common
+# Only a forwarding guard. Never wait for WAN or start VPN here.
+START=18
+start() {
+ [ -f /etc/beryl/protection.json ] || return 0
+ [ "$(jsonfilter -i /etc/beryl/protection.json -e '@.mode' 2>/dev/null)" = strict ] || return 0
+ [ "$(jsonfilter -i /etc/beryl/settings -e '@.enabled' 2>/dev/null)" != false ] || return 0
+ /usr/libexec/beryl-fw lock || logger -t beryl 'Cannot install early LAN guard'
+}
+BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl-bootstrap.toml" <<'BERYL_FILE'
 server_names = ['quad-a','quad-b']
@@ -210,6 +222,45 @@ mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl-fw" <<'BERYL_FILE'
 #!/bin/sh
 set -eu
+case "$1" in
+ lock)
+  # Atomic recreation keeps the previous table on a failed transaction.
+  nft -f - <<'LOCK'
+add table inet beryl_lock
+delete table inet beryl_lock
+table inet beryl_lock {
+ chain localdns {
+  type filter hook input priority -10; policy accept;
+  iifname "br-lan" meta l4proto { tcp, udp } th dport 53 counter drop
+ }
+ chain dns {
+  type filter hook prerouting priority -151; policy accept;
+  iifname != "br-lan" return
+  fib daddr type local return
+  meta l4proto { tcp, udp } th dport { 53, 853 } counter drop
+ }
+ chain guard {
+  type filter hook forward priority -10; policy accept;
+  iifname != "br-lan" return
+  ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+  counter drop
+ }
+}
+LOCK
+  exit ;;
+ dns-on)
+  nft flush chain inet beryl_lock localdns
+  exit ;;
+ dns-off)
+  nft -f - <<'DNS'
+flush chain inet beryl_lock localdns
+add rule inet beryl_lock localdns iifname "br-lan" meta l4proto { tcp, udp } th dport 53 counter drop
+DNS
+  exit ;;
+ unlock)
+  if nft list table inet beryl_lock >/dev/null 2>&1; then nft delete table inet beryl_lock; fi
+  exit ;;
+esac
 clean() {
  nft list table inet beryl_vpn >/dev/null 2>&1 || return 0
  nft delete table inet beryl_vpn 2>/dev/null || :
@@ -290,7 +341,25 @@ def commit(new):
     cfg=new
 
 import beryl_plus as plus
+import beryl_safety as safety
 repair_at=0
+def emergency():
+    global event
+    if safety.mode()!='emergency':return False
+    commit(dict(cfg,enabled=False))
+    apply()
+    event='Аварийный выход напрямую · VPN выключен'
+    plus.write(D/'emergency',time.strftime('%d.%m %H:%M:%S'))
+    plus.log(event)
+    return True
+
+def allow_repair(now):
+    global health_status
+    if safety.permit(now):return True
+    health_status='Лимит перезапусков · пауза'
+    if not emergency():plus.log(health_status)
+    return False
+
 def supervise():
     global repair_at
     global gate,stable_since,recoveries,probe_at
@@ -300,6 +369,8 @@ def supervise():
     if not worker or worker.poll()!=None:
         if now>=restart_at:
             restart_at=now+60
+            if not allow_repair(now):return
+            if len(safety.attempts(now))>=2:safety.recover()
             apply()
             event='Перезапуск после остановки процесса'
         return
@@ -389,6 +460,10 @@ def supervise():
         if target==new['preferred'] and owner==new.get('home',owner):
             new.pop('preferred')
             new.pop('home',None)
+        if cfg.get('current') and not safety.permit(now):
+            health_status='Лимит перезапусков · пауза'
+            next_test=now+30
+            return
         commit(new)
         cool[old]=now+600
         event=time.strftime('%H:%M')+' · '+old+' → '+target
@@ -403,6 +478,10 @@ def supervise():
             plus.log('Восстановление · перезапуск DoH')
             subprocess.Popen(['/etc/init.d/beryl-doh','restart'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     if fails==2 and repair_at-600<=now<repair_at and not (D/'repair-done').exists() and cfg.get('current'):
+        if not allow_repair(now):
+            next_test=now+30
+            return
+        safety.recover()
         plus.log('Восстановление · перезапуск Xray')
         (D/'repair-done').touch()
         apply(True)
@@ -412,12 +491,46 @@ def supervise():
         next_test=now+5
     else:
         offset=result.get('offset',offset+2)
+        if (result.get('empty') or result.get('unavailable') and offset==0) and emergency():return
         health_status=('Нет других серверов' if result.get('empty') else
             'Резерв не загружен' if result.get('error') else 'Нет ответа от резервных узлов')+' · повтор через 15 с'
         next_test=now+15
 
 class Panel(HTTPServer):
     next_catalog=0
+    next_guard=0
+    next_audit=0
+    previous_dns=''
+    def protect(self):
+        global restart_at
+        if not cfg['enabled']:return
+        now=time.monotonic()
+        if now<getattr(self,'next_protect',0):return
+        self.next_protect=now+5
+        if now>=self.next_guard:
+            self.next_guard=now+15
+            if safety.mode()=='strict' and not safety.locked():
+                safety.enforce(True)
+                plus.log('Kill Switch · восстановлены правила')
+            dns=safety.dns_status()
+            if safety.mode()=='strict':safety.lan_dns(dns=='vpn')
+            if dns!=self.previous_dns:
+                self.previous_dns=dns
+                if dns!='vpn':plus.log('Контроль DNS · '+{'direct':'прямой DoH','missing':'нет правил','mismatch':'правила отличаются'}[dns])
+                else:plus.log('Контроль DNS · через VPN')
+        generation=plus.read(D/'generation',0)
+        if not generation:return
+        age=now-generation/1e9
+        if age>=30 and now>=self.next_audit:
+            if safety.launch():self.next_audit=now+300
+            else:self.next_audit=now+15
+        status=plus.read(D/'status',{})
+        if age>=180 and not status.get('ready') and status.get('message','').startswith('Ошибка') and now>=restart_at:
+            restart_at=now+60
+            if allow_repair(now):
+                safety.recover()
+                apply()
+
     def service_actions(self):
         global next_test,health_status
         # Run the existing locked catalogue worker even when LuCI is closed.
@@ -430,6 +543,8 @@ class Panel(HTTPServer):
                     import beryl_catalog
                     beryl_catalog.state({'current':cfg['current']})
                 except (OSError,ValueError,KeyError):pass
+        try:self.protect()
+        except Exception:plus.log('Ошибка контроля защиты')
         try: supervise()
         except Exception:
             cancel()
@@ -443,7 +558,7 @@ def reset_checks():
     recoveries=0
     probe_at=time.monotonic()+120
 
-def apply(reserve=False,pick=False):
+def apply(reserve=False,pick=False,shutdown=False):
     global fails,offset,next_test,health_status,event
     cancel()
     fails=offset=0
@@ -453,16 +568,22 @@ def apply(reserve=False,pick=False):
     if not reserve: event=''
 
     global worker
+    if cfg['enabled'] and safety.mode()=='strict':safety.enforce(True)
     if worker and worker.poll() is None:
         worker.terminate()
         worker.wait()
+    plus.write(D/'generation',time.monotonic_ns())
+    if 'server' in globals():server.next_audit=0
     (D/'status').unlink(missing_ok=True)
     (D/'startup').unlink(missing_ok=True)
     (D/'confirmed').unlink(missing_ok=True)
     if cfg['enabled']:
+        (D/'emergency').unlink(missing_ok=True)
+        if safety.mode()!='strict':safety.enforce(True)
         worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'],env=dict(os.environ,BERYL_PICK='1' if pick else '',BERYL_RESERVE='1' if reserve else '0'))
     else:
         subprocess.run(['/usr/libexec/beryl-fw','stop'])
+        if not shutdown:safety.enforce(False)
         if not cfg['profiles']:
             (P/'last-good.gz').unlink(missing_ok=True)
         for f in D.glob('*.json'): f.unlink()
@@ -513,6 +634,12 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<n<8192: raise ValueError()
             x=json.loads(self.rfile.read(n))
             action=x['action']
+            if action=='protection':
+                safety.change(x['name'],cfg['enabled'])
+                return self.respond(b'{}')
+            if action=='audit':
+                if not cfg['enabled'] or not safety.launch():raise ValueError()
+                return self.respond(b'{}')
             if action in ('auto_on','auto_off'):
                 global next_test,fails,offset,health_status
                 commit(dict(cfg,auto=action=='auto_on'))
@@ -529,6 +656,7 @@ class Handler(BaseHTTPRequestHandler):
             new=json.loads(json.dumps(cfg))
             if action=='restart':
                 if not cfg['enabled'] or not cfg['current']: raise ValueError()
+                (D/'retries').unlink(missing_ok=True)
                 apply()
                 return self.respond(b'{}')
             pick=action=='pick'
@@ -566,6 +694,7 @@ class Handler(BaseHTTPRequestHandler):
             removed=set(cfg['profiles'].values())-set(new['profiles'].values())
             previous=cfg['profiles'].get(cfg['current'])
             commit(new)
+            if removed:(P/'verified.gz').unlink(missing_ok=True)
             for old_url in removed:
                 (D/('catalog-'+hashlib.sha256(old_url.encode()).hexdigest())).unlink(missing_ok=True)
             if previous!=cfg['profiles'].get(cfg['current']):
@@ -575,7 +704,7 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(b'{}')
 def stop(*args):
     cfg['enabled']=False
-    apply()
+    apply(shutdown=True)
     raise SystemExit
 signal.signal(signal.SIGTERM,stop)
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -919,6 +1048,8 @@ def main():
     wanted=setting('server')
     template=None
     try:
+        import beryl_safety
+        if not cache.exists():beryl_safety.recover()
         if cache.exists():
             try:
                 key,oldnames,description,cached=json.loads(gzip.decompress(cache.read_bytes()))
@@ -956,6 +1087,8 @@ def main():
                     due=time.monotonic()+60 if interval else float('inf')
                 del cached
             except Exception:
+                if not child and beryl_safety.recover():
+                    raise RuntimeError('restored verified cache')
                 due=0
         while True:
             if child and child.poll() is not None:
@@ -1089,7 +1222,9 @@ def main():
                     del cfg,db,current
                     due=time.monotonic()+(60 if fast or note==' · подписка из памяти' else interval) if interval else float('inf')
                 except Exception:
-                    if not child:stage('failed')
+                    if not child:
+                        stage('failed')
+                        if beryl_safety.recover():raise RuntimeError('restored verified cache')
                     status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
                     due=time.monotonic()+60 if interval else float('inf')
                 finally:
@@ -1116,7 +1251,7 @@ import base64,gzip,hashlib,hmac,io,json,os,secrets,subprocess as sp,sys,tempfile
 from datetime import date
 import beryl_devices as dev,beryl_plus as plus,beryl_groups,beryl_sites
 from beryl_devices import D,P,read,write,atomic
-FILES=('settings','preferences','sites','devices','switches','ts-history.json','via.json','groups.json','usage.gz')
+FILES=('settings','preferences','sites','devices','switches','ts-history.json','via.json','groups.json','protection.json','usage.gz')
 LIMIT=4194304
 SIZE=12000
 
@@ -1135,6 +1270,7 @@ def validate(data):
     for name,url in c['profiles'].items():
         if not 0<len(name)<=60:raise ValueError()
         beryl_groups.origin(url)
+    if data.get('protection.json',{'mode':'normal'}).get('mode') not in ('normal','strict','emergency'):raise ValueError()
     import beryl_features
     beryl_features.validate(data.get('groups.json',[]))
     if 'preferences' in data:plus.validate(data['preferences'])
@@ -1194,7 +1330,7 @@ def restore(data):
     def service(action):sp.run(['/etc/init.d/beryl',action],check=True,timeout=60)
     with lock,plus.guard('work.lock'):
         service('stop')
-        files=FILES+('reserve','last-good.gz')
+        files=FILES+('reserve','last-good.gz','verified.gz')
         try:
             old={n:(P/n).read_bytes() for n in files if (P/n).exists()}
             try:
@@ -1745,10 +1881,14 @@ def apply(text):
         tmp.replace(CONF)
     import beryl_plus
     beryl_plus.log('DNS · '+('прямой резерв' if text==config(DIRECT) else 'через VPN' if 'server='+VPN in text else 'AdGuard Home через VPN'))
+    import beryl_safety as safety
+    strict=safety.mode()=='strict' and safety.locked()
+    if strict:safety.lan_dns(False)
     put(text)
     try:
         sp.run(['dnsmasq','--test','-C',str(CONF)],check=True,timeout=5)
         sp.run(['/etc/init.d/dnsmasq','restart'],timeout=20,check=True)
+        if strict and text!=config(DIRECT):safety.lan_dns(True)
     except Exception:
         put(old)
         sp.run(['/etc/init.d/dnsmasq','restart'],timeout=20)
@@ -2315,7 +2455,8 @@ def state():
     except (OSError,ValueError):temp=None
     h=dev.history()
     import beryl_features
-    return dict(features=beryl_features.state(),startup=startup(),platform=platform_info(),prefs=prefs(),via=read(P/'via.json',{}),events=sorted(rows,reverse=True)[:50],
+    import beryl_safety
+    return dict(safety=beryl_safety.report(),features=beryl_features.state(),startup=startup(),platform=platform_info(),prefs=prefs(),via=read(P/'via.json',{}),events=sorted(rows,reverse=True)[:50],
         cpu=round(100*(1-(idle-b)/(total-a))) if total>a else None,temp=temp,
         ram=round(100*(1-mem['MemAvailable']/mem['MemTotal'])),clients=sum(d['online'] for d in dev.discover().values()),
         series=h.get('series',[]) if 0<=time.monotonic()-h.get('at',-60)<18 else [])
@@ -2351,6 +2492,144 @@ def action(op,x):
         import beryl_archive
         return beryl_archive.action(op,x)
     return {'ok':True}
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_safety.py" <<'BERYL_FILE'
+"""Bounded recovery, verified tunnel cache and independent post-start checks."""
+import gzip,json,subprocess as sp,sys,time
+from pathlib import Path
+from beryl_devices import D,P,read,write,atomic
+from beryl_plus import log,guard
+POLICY=P/'protection.json'
+SAFE=P/'verified.gz'
+FW='/usr/libexec/beryl-fw'
+MODES=('normal','strict','emergency')
+WINDOW=600
+LIMIT=3
+
+def mode():
+    return read(POLICY,{}).get('mode','normal')
+
+def locked():
+    try:
+        table=sp.check_output(['nft','list','table','inet','beryl_lock'],stderr=sp.DEVNULL,timeout=3)
+        return all(x in table for x in (b'hook forward',b'hook prerouting',b'chain localdns',b'drop'))
+    except (OSError,sp.SubprocessError):return False
+
+def lan_dns(allow):
+    sp.run([FW,'dns-on' if allow else 'dns-off'],check=True,capture_output=True,timeout=4)
+
+def enforce(enabled,policy=None):
+    need=enabled and (policy or mode())=='strict'
+    if need or locked():
+        sp.run([FW,'lock' if need else 'unlock'],check=True,capture_output=True,timeout=5)
+
+    if need and dns_status()=='vpn':lan_dns(True)
+
+def change(value,enabled):
+    if value not in MODES:raise ValueError()
+    old=mode()
+    try:
+        enforce(enabled,value)
+        write(POLICY,dict(mode=value))
+    except Exception:
+        enforce(enabled,old)
+        raise
+    log('Защита · '+{'normal':'обычный режим','strict':'Kill Switch','emergency':'разрешён аварийный выход'}[value])
+
+def attempts(now):
+    return [t for t in read(D/'retries',[]) if 0<=now-t<WINDOW]
+
+def permit(now):
+    recent=attempts(now)
+    if len(recent)>=LIMIT:return False
+    write(D/'retries',recent+[now])
+    return True
+
+def key():
+    import beryl as b
+    return b.identity()
+
+def snapshot():
+    # Keep only the running configuration after successful connectivity checks.
+    import beryl as b
+    old=b.read('status')
+    if not old.get('ready') or not old.get('country'):return
+    signature=key()
+    stamp=(D/'active.json').stat().st_mtime_ns
+    if SAFE.exists() and read(D/'verified-stamp',None)==[signature,stamp]:return
+    active=b.read('active.json')
+    if not active['routing']['rules'] or not active['outbounds']:return
+    title=old['message'].split(' · ')[:4]
+    blob=json.dumps([signature,old['names'],' · '.join(title),active],sort_keys=True,separators=(',',':')).encode()
+    packed=gzip.compress(blob,compresslevel=1,mtime=0)
+    if key()!=signature or (D/'active.json').stat().st_mtime_ns!=stamp:return
+    if not SAFE.exists() or SAFE.read_bytes()!=packed:atomic(SAFE,packed)
+    write(D/'verified-stamp',[signature,stamp])
+
+def recover():
+    import beryl as b
+    try:
+        packed=SAFE.read_bytes()
+        ident,names,title,data=json.loads(gzip.decompress(packed))
+        if ident!=key() or not names or not data['routing']['rules'] or not data['outbounds']:return False
+        if b.cache.exists() and b.cache.read_bytes()==packed:return False
+        atomic(b.cache,packed)
+        log('Восстановлена проверенная конфигурация Xray')
+        write(D/'restored',time.strftime('%d.%m %H:%M:%S'))
+        return True
+    except Exception:return False
+
+def dns_status():
+    import beryl_dns as dns
+    try:current=dns.CONF.read_text()
+    except OSError:return 'missing'
+    if current==dns.config(dns.DIRECT):return 'direct'
+    if current!=dns.config(dns.VPN):return 'mismatch'
+    return 'vpn'
+
+def full(generation):
+    import beryl_diag as diag,beryl_ts
+    def test(fn):
+        try:return fn()[0] is True
+        except Exception:return False
+    with guard('work.lock'):
+        if read(D/'generation',None)!=generation:return
+        tests={n:test(fn) for n,fn in [('xray',diag.xray),('routes',diag.routing),('vpn',lambda:diag.internet(True)),('dns',diag.dnsroute),('resolver',diag.resolver)]}
+        try:
+            ts=beryl_ts.read()
+            tests['tailscale']=bool(ts['connected']) if ts['wanted'] else None
+        except Exception:tests['tailscale']=False if Path(beryl_ts.CLI[0]).exists() else None
+        if read(D/'generation',None)!=generation:return
+        if all(tests[n] for n in ('xray','routes','vpn','dns','resolver')):
+            try:snapshot()
+            except Exception:log('Не удалось сохранить проверенную конфигурацию')
+        if read(D/'generation',None)==generation:
+            write(D/'selftest',dict(tests=tests,at=time.strftime('%d.%m %H:%M:%S'),generation=generation))
+            log('Самодиагностика · '+('требуется проверка' if False in tests.values() else 'успешно'))
+
+def launch():
+    lock=guard('selftest.lock',False)
+    if not lock:return False
+    with lock:
+        generation=read(D/'generation',None)
+        if generation is None:return False
+        sp.Popen([sys.executable,'-B',__file__,str(generation)],pass_fds=(lock.fileno(),),
+             start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+        return True
+
+def report():
+    now=time.monotonic()
+    recent=attempts(now)
+    test=read(D/'selftest',{})
+    if test.get('generation')!=read(D/'generation',None):test={}
+    f=guard('selftest.lock',False)
+    if f:f.close()
+    return dict(mode=mode(),locked=locked(),dns=dns_status(),tests=test.get('tests',{}),at=test.get('at',''),
+        checking=f is None,attempts=len(recent),pause=max(0,int(recent[0]+WINDOW-now)) if len(recent)>=LIMIT else 0,
+        verified=SAFE.exists(),restored=read(D/'restored',''),emergency=read(D/'emergency',''))
+
+if __name__=='__main__':full(int(sys.argv[1]))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_sites.py" <<'BERYL_FILE'
@@ -2413,7 +2692,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.25.0-r1'
+VERSION='1.26.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -3654,7 +3933,7 @@ return view.extend({
     [s.health,s.preferred?'Предпочтительный сервер · '+s.preferred:'',s.event].filter(Boolean).join(' · ');
    const groups=s.catalog||[{profile:s.current,names:s.countries||[]}];
    const available=groups.flatMap(g=>g.names.map(n=>[g.profile,n]));
-   show25(s,groups);showStartup24(s);render23(s,groups,available);
+   show26(s);show25(s,groups);showStartup24(s);render23(s,groups,available);
    const states={encrypted:'требуется шифрование',invalid:'ссылка отклонена',unsupported:'формат не поддерживается',unavailable:'ошибка загрузки'};
    const nested=groups.flatMap(g=>(g.nested||[]).map(x=>[g.profile,x.id,x.title,
     x.status==='ok'?'Серверов: '+x.count:'0 серверов · '+(states[x.status]||'нет данных')].filter(Boolean).join(' · ')));
@@ -3734,6 +4013,7 @@ return view.extend({
   name.oninput=interval.oninput=controls;
   function button(label,action){
    return E('button',{type:'button',style:'font-size:13px;padding:4px 10px;min-height:30px;line-height:1.4',class:'btn cbi-button '+(action==='start'?'cbi-button-apply':''),click:ui.createHandlerFn(this,function(){
+    if(action==='stop'&&last.plus?.safety?.locked&&!confirm('Выключить VPN и снять блокировку Kill Switch?'))return;
     if(action==='delete'&&!confirm('Удалить подписку «'+profiles.value+'»?'))return;
     if(action==='save'&&last.enabled&&!confirm('Сохранить настройки и выключить VPN?'))return;
     toggleMore(false);
@@ -4354,8 +4634,58 @@ return view.extend({
    result25.replaceChildren(E('p',{},b.running?'Измерений завершено · '+b.count+'/6':b.error?'Замер не завершён. Повторите при стабильном соединении.':b.rows?b.time+' · Медиана напрямую '+b.direct+' Мбит/с · через VPN '+b.vpn+' Мбит/с · пик VPN '+b.peak+' Мбит/с. '+hints[b.hint]:''),
     ...(b.rows||[]).map(([v,c],i)=>E('div',{},(i%2?'VPN':'Напрямую')+' · '+v+' Мбит/с · самое загруженное ядро '+c+'%')));
   }
+  const mode26=E('select'),note26=E('div'),detail26=E('div'),flags26=E('div'),alert26=E('p');
+  const modes26={normal:'Обычный режим',strict:'Kill Switch',emergency:'Аварийный выход напрямую'};
+  Object.entries(modes26).forEach(([v,label])=>mode26.add(new Option(label,v)));
+  const select26=()=>{
+   note26.textContent={
+    normal:'При сбое служба восстанавливает VPN. Дополнительная блокировка во время запуска выключена.',
+    strict:'Пока VPN включён, запрещён обход туннеля клиентами основной сети. Белый список обрабатывает Xray. Если Xray остановлен, внешние сайты недоступны. Выключение VPN вручную снимает блокировку.',
+    emergency:'При исчерпании попыток восстановления или недоступности всех резервов VPN выключится. Интернет пойдёт напрямую до ручного запуска VPN.'
+   }[mode26.value]
+  };
+  mode26.onchange=select26;
+  const save26=btn23('Применить режим',async()=>{
+   if(mode26.value==='emergency'&&!confirm('Разрешить автоматический выход в интернет без VPN при аварии?'))return;
+   if(last.plus.safety.mode==='strict'&&mode26.value!=='strict'&&!confirm('Снять дополнительную блокировку Kill Switch?'))return;
+   const reply=await apply(mode26.value,'protection','','','');
+   if(reply.error)throw Error();
+   const s=await state();
+   if(s.plus.safety.mode!==mode26.value)throw Error();
+   update(s,false)
+  });
+  const audit26=btn23('Проверить защиту',async()=>{
+   const r=await apply('','audit','','','');
+   if(r.error)throw Error();
+   update(await state(),false)
+  });
+  const protection26=E('div',{},[
+   E('h3',{},'Защита и восстановление'),
+   E('div',{style:box23},[E('div',{style:group},[mode26,save26]),note26,detail26]),
+   E('h4',{},'Самодиагностика'),flags26,audit26,
+   E('p',{},'Первый запуск через 30 секунд, затем каждые 5 минут. Если идёт обновление правил или другая проверка, тест дождётся своей очереди.'),
+   E('p',{},'Контроль DNS проверяет настройки роутера и ответы Quad9. Отдельный DNS внутри приложений и браузеров может использовать свой маршрут.')
+  ]);
+  let lastMode26='';
+  function show26(s){
+   const f=s.plus?.safety;if(!f)return;
+   if(lastMode26!==f.mode){lastMode26=mode26.value=f.mode;select26()}
+   const dns={vpn:'Настроен DoH через VPN',direct:'Резервный DoH напрямую',missing:'Нет правил DoH',mismatch:'Правила DNS отличаются от ожидаемых'}[f.dns];
+   const status=f.locked?'Блокировка LAN действует':f.mode==='strict'&&s.enabled?'Ошибка блокировки LAN':'Дополнительная блокировка LAN выключена';
+   alert26.textContent=[f.emergency&&!s.enabled?'Аварийный выход напрямую с '+f.emergency:'',s.enabled&&f.dns!=='vpn'?dns:'',s.enabled&&f.mode==='strict'?status:'',s.enabled&&f.pause?'Лимит перезапусков · '+f.pause+' с':''].filter(Boolean).join(' · ');
+   alert26.hidden=!alert26.textContent;
+   detail26.replaceChildren(...[
+    'Текущий режим · '+modes26[f.mode],status,dns,'Автоперезапусков за 10 минут · '+f.attempts+' из 3',
+    f.verified?'Проверенная конфигурация Xray сохранена':'Ожидание проверенной конфигурации Xray',
+    f.restored?'Копия восстановлена · '+f.restored:''
+   ].filter(Boolean).map(v=>E('div',{style:'padding-top:6px'},v)));
+   const labels={xray:'Xray',routes:'Маршрутизация и TPROXY',vpn:'HTTPS через VPN',dns:'Quad9 DoH через VPN',resolver:'Проверка DNS-резолвера',tailscale:'Tailscale'};
+   flags26.replaceChildren(E('p',{},!s.enabled?'VPN выключен':f.checking?'Идёт проверка…':f.at?'Последняя проверка · '+f.at:'Ожидание проверки'),
+    E('div',{style:columns23},Object.entries(f.tests).map(([k,v])=>E('div',{style:box23},[(v===null?'Отключено · ':v?'✓ ':'⚠ '),labels[k]]))));
+   audit26.disabled=!s.enabled||f.checking;
+  }
   const pages=[
-   ['Обзор',[ipBlock,summary,timeline24,dashboard,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
+   ['Обзор',[ipBlock,summary,alert26,timeline24,dashboard,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),starsBox,reserve23,subgroups,
     E('p',{},'Выбор сервера сразу включает его подписку и запускает VPN. После названия указана подписка. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
     row('Авторезерв',E('div',{},[E('label',{},[automatic,' Переключаться после трёх сбоев при доступном интернете и возвращаться на выбранный сервер']),health]))]],
@@ -4365,7 +4695,7 @@ return view.extend({
    ['Устройства',[devicesBox]],
    ['Статистика',[statsBox]],
    ['Tailscale',[tsBox]],
-   ['Настройки',[updates,time23,backup23]],['Журнал',[journal]]
+   ['Настройки',[updates,time23,backup23]],['Журнал',[journal]],['Защита',[protection26]]
   ];
   const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
   const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
@@ -4419,10 +4749,10 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.25.0-r1'
+logstep 'Начало установки 1.26.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
-for f in settings sites devices via.json preferences groups.json; do
+for f in settings sites devices via.json preferences groups.json protection.json; do
  if [ -f "/etc/beryl/$f" ]; then sha256sum "/etc/beryl/$f" >>"$W/preserved"; fi
 done
 apk --no-network --allow-untrusted add "$W"/*.apk
@@ -4466,6 +4796,7 @@ fi
 for cache in /tmp/luci-indexcache.*; do [ ! -f "$cache" ] || rm "$cache"; done
 /etc/init.d/beryl disable
 /etc/init.d/beryl enable
+/etc/init.d/beryl-guard enable
 test -L /etc/rc.d/S99beryl
 /etc/init.d/beryl start
 /etc/init.d/rpcd enable
