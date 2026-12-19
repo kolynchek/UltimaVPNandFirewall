@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=1b7695277427978cab2db698926f5733fd7199092e1a272068a1ee63a40f89ae
+sha=9a2109807a13d4d707d3090c43330631c9c5896da3e27d56c17d48f12f555690
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.5-r1
+pkgver = 1.17.6-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.5-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.17.6-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -690,8 +690,12 @@ def prepare(cfg,personal=None,choices=None):
     cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
     cfg['inbounds']=[{'tag':'health','listen':'127.0.0.1','port':10809,'protocol':'socks','settings':{'auth':'noauth'}},cfg['inbounds'][-1]]
     rules=cfg['routing']['rules']
-    if rules[0].get('inboundTag')!=['health']:
-        rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'proxy'})
+    # SOCKS inbound and proxy outbound count different framing bytes.
+    # Rebuild the isolated probe outbound even when loading an older cached route.
+    cfg['outbounds']=[o for o in cfg['outbounds'] if o.get('tag')!='health-out']
+    cfg['outbounds'].append(dict(cfg['outbounds'][0],tag='health-out'))
+    rules[:]=[r for r in rules if r.get('inboundTag')!=['health']]
+    rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'health-out'})
     sites.merge(rules,sites.load() if personal is None else personal)
     devices.prepare(cfg,devices.config() if choices is None else choices)
     for rule in rules:
@@ -1137,16 +1141,12 @@ def sample(data,stats,identity,keys,now,today):
     prev=data.get('prev',{}) if data.get('id')==identity else {}
     dt=now-data.get('at',now)
     delta=[0,0]
-    health=[0,0]
     for name,val in stats.items():
         fields=name.split('>>>')
         if len(fields)!=4 or fields[2]!='traffic':continue
         side,key,_,flow=fields
         if side=='inbound':
             if key.startswith('lan') and key[3:].isdigit() and int(key[3:])<len(keys):label=keys[int(key[3:])]
-            elif key=='health':
-                health[0 if flow=='downlink' else 1]=max(0,val-prev.get(name,0))
-                continue
             elif key in ('guest','other'):label=key
             else:continue
         elif side=='outbound':
@@ -1161,10 +1161,6 @@ def sample(data,stats,identity,keys,now,today):
             day.setdefault(label,[0,0])[idx]+=diff
             if side=='outbound':delta[idx]+=diff
             else:clients.setdefault(label,[0,0])[idx]+=diff
-    if 'vpn' in day:
-        for i in (0,1):
-            day['vpn'][i]=max(0,day['vpn'][i]-health[i])
-            delta[i]=max(0,delta[i]-health[i])
     rate=[int(v/dt) for v in delta] if prev and 0<dt<18 else [0,0]
     rates={k:[int(v/dt) for v in pair] for k,pair in clients.items()} if prev and 0<dt<18 else {}
     data['live']=(data.get('live',[])+[rates])[-60:]
@@ -1485,7 +1481,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.5-r1'
+VERSION='1.17.6-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2889,7 +2885,7 @@ return view.extend({
   const statsBox=E('div',{class:'cbi-section'},[E('h3',{},'Статистика трафика'),E('div',{style:group},statButtons),statRows,
    E('h3',{},'Трафик устройства'),picker,details17,
    E('h3',{},'История переключений основного сервера'),events17,
-   E('small',{},'Показан трафик Xray при включённом VPN. Служебные запросы через контрольный порт вычитаются. Трафик Tailscale, локальной сети и трафик вне Xray не учитываются. Дни по времени роутера. Сохранение раз в час и при штатной остановке.')]);
+   E('small',{},'Показан трафик Xray при включённом VPN. Служебные запросы через контрольный порт учитываются отдельно и не входят в итог. Трафик Tailscale, локальной сети и трафик вне Xray не учитываются. Дни по времени роутера. Сохранение раз в час и при штатной остановке.')]);
   function renderStats16(){
    const data=stats16;if(!data.periods)return;
    statButtons.forEach((b,i)=>{b.className='btn cbi-button'+([1,7,30,365][i]===period16?' cbi-button-apply':'');b.setAttribute('aria-pressed',String([1,7,30,365][i]===period16))});
@@ -3020,7 +3016,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.5-r1'
+logstep 'Начало установки 1.17.6-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
