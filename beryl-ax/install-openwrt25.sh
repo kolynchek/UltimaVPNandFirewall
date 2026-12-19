@@ -82,7 +82,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.18.1-r1
+pkgver = 1.18.2-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -96,7 +96,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.18.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.18.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1585,7 +1585,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.18.1-r1'
+VERSION='1.18.2-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1923,7 +1923,7 @@ def youtube_stream():
     if not match:return None,'Плеер не сообщил адрес видеосервера'
     code=command('curl','-q','-sS','-m','7',*youtube_proxy,'-o','/dev/null','-w','%{http_code}','https://'+match[1]+'/generate_204')
     if code!='204':return False,'Видеосервер YouTube · HTTP '+code
-    return 'partial',f'Плеер: {len(videos)} видеоформатов · видеосервер HTTP 204 · воспроизведение не подтверждено'
+    return 'partial',f'Плеер: {len(videos)} видеоформатов · SABR · видеосервер HTTP 204 · нет прямой ссылки для проверки видео'
 
 def resolver():
     answers=doh.txt('on.quad9.net')
@@ -2065,14 +2065,26 @@ def marketplace(host):
     domain='domain:'+host.removeprefix('www.')
     if not any(r.get('outboundTag')=='direct' and domain in r.get('domain',[]) for r in rules):
         return False,'Не найдено прямое правило для сайта'
-    code,msg=https('https://'+host+'/')
-    if code not in (403,429,439,498):return verdict(code),msg
-    # A restricted home page is never counted as a successful page load.
-    icon=sp.run(['curl','-q','-4sS','--noproxy','*','--max-time','6','--max-filesize','131072',
-                 '-w','%{http_code}','https://'+host+'/favicon.ico'],capture_output=True,timeout=8)
-    if icon.returncode or not icon.stdout.endswith(b'200') or not icon.stdout.startswith((b'\x00\x00\x01\x00',b'\x89PNG\r\n\x1a\n')):
-        return verdict(code),'Главная · '+msg+' · статический файл не подтверждён'
-    return 'partial',f'Напрямую · значок сайта HTTP 200 · главная HTTP {code}'
+    # Read a bounded response. A redirect or a challenge with HTTP 200 is insufficient.
+    raw=sp.run(['curl','-q','-4sS','--noproxy','*','--max-time','7','--max-filesize','4194304',
+                '-w','\n%{http_code} %{content_type}','https://'+host+'/'],capture_output=True,timeout=9,check=True).stdout
+    body,_,meta=raw.rpartition(b'\n')
+    status,_,mime=meta.partition(b' ')
+    code=int(status)
+    msg=f'Прямой запрос · главная HTTP {code}'
+    if code in (403,429,439,498):
+        reason='ограничение частоты запросов' if code==429 else 'сайт ограничил запрос роутера'
+        return 'partial',msg+' · '+reason
+    if 200<=code<400:
+        title=re.search(rb'<title\b[^>]*>(.*?)</title>',body,re.I|re.S)
+        brand='авито' if host=='www.avito.ru' else 'wildberries'
+        heading=title[1].decode('utf-8','replace').lower() if title else ''
+        if (code==200 and mime.lower().split(b';')[0]==b'text/html'
+            and brand in heading and not re.search('captcha|challenge|доступ ограничен|проверка браузера',heading)
+            and re.search(rb'<body\b',body,re.I)):
+            return True,msg+' · HTML и заголовок подтверждены'
+        return 'partial',msg+' · содержимое главной не подтверждено'
+    return verdict(code),msg
 
 def service(host,tunnel):
     if not tunnel and host in ('www.wildberries.ru','www.avito.ru'):return marketplace(host)
@@ -2905,10 +2917,11 @@ return view.extend({
     for(const [section,n] of plan){
      if(section!==g)continue;
      const r=rows[n],v=r?r[1]:'Ожидание…',mark=!r?'':r[0]==='partial'?'◐ Частично · ':r[0]===null?'⚠ ':r[0]?'✅ ':'❌ ';
-     const hint=r&&r[0]==='partial'?(n==='Видео YouTube'?'Проверьте воспроизведение в приложении.':'Сайт ограничил запрос роутера. Проверьте главную страницу в браузере.'):r&&r[0]!==true?advice14(n,v):'';
+     const link=r&&r[0]==='partial'?({'Видео YouTube':'https://www.youtube.com/watch?v=M7lc1UVf-VE',Wildberries:'https://www.wildberries.ru/','Авито':'https://www.avito.ru/'})[n]:null;
+     const hint=link?'Проверьте с устройства в Wi-Fi Beryl. При удалённом доступе через Tailscale маршрут может отличаться.':r&&r[0]!==true?advice14(n,v):'';
      lines.push(n+' '+mark+v.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[IP]')+' '+hint);
      content.push(E('div',{style:'display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid #8884'},[
-      E('strong',{},n),E('span',{},mark+v),...(hint?[E('small',{style:'width:100%'},hint)]:[])]));
+      E('strong',{},n),E('span',{},mark+v),...(hint?[E('small',{style:'width:100%'},[hint,...(link?[' ',E('a',{href:link,target:'_blank',rel:'noopener noreferrer'},n==='Видео YouTube'?'Открыть ролик':'Открыть главную')]:[])])]:[])]));
     }
    }
    plain14=lines.join('\n');report.replaceChildren(...content);
@@ -3209,7 +3222,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.18.1-r1'
+logstep 'Начало установки 1.18.2-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
