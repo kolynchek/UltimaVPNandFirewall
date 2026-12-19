@@ -116,7 +116,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.27.0-r2
+pkgver = 1.28.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +130,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.27.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.28.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -739,7 +739,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: return self.send_error(400)
         apply(pick=pick)
         self.respond(b'{}')
+import beryl_metrics
 def stop(*args):
+    try:beryl_metrics.save('monitor28',beryl_metrics.load('monitor28'),True)
+    except Exception:pass
     cfg['enabled']=False
     apply(shutdown=True)
     raise SystemExit
@@ -761,6 +764,7 @@ try:
     import beryl_ts
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
+threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
@@ -1066,6 +1070,7 @@ def main():
         raise SystemExit
     signal.signal(signal.SIGTERM,stop)
     def run():
+        devices.identify28('proxy',setting('current'),wanted)
         return subprocess.Popen(['xray','run','-config',str(D/'active.json')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     summary=''
     applied=None
@@ -1686,6 +1691,11 @@ def slots():
 def tag(mac,keys):
     return 'guest' if mac=='guest' else 'lan'+str(keys.index(mac))
 
+def identify28(tag,profile,name):
+    owners=read(D/'owners28',{})
+    owners[tag]=[profile,name]
+    write(D/'owners28',owners)
+
 def prepare(cfg,choices):
     keys=slots()
     cfg['stats']={}
@@ -1708,6 +1718,7 @@ def prepare(cfg,choices):
             dest='block'
             if proxy:
                 dest='pin-'+hashlib.sha256(json.dumps(proxy,sort_keys=True).encode()).hexdigest()[:20]
+                identify28(dest,read(P/'settings',{}).get('current',''),mode[4:])
                 if dest not in used:cfg['outbounds'].append(dict(proxy,tag=dest))
                 used.add(dest)
         rules.insert(1,dict(type='field',inboundTag=[tag(mac,keys)],outboundTag=dest))
@@ -1766,12 +1777,16 @@ def history():
     return data
 
 def sync():
+    try:
+        import beryl_metrics
+        beryl_metrics.sync()
+    except Exception:pass
     days=history().get('days',{})
     if not days:return
     data=gzip.compress(json.dumps(days,sort_keys=True,separators=(',',':')).encode(),mtime=0)
     if not HISTORY.exists() or HISTORY.read_bytes()!=data:atomic(HISTORY,data)
 
-def sample(data,stats,identity,keys,now,today):
+def sample(data,stats,identity,keys,now,today,flows=None):
     days=data.setdefault('days',{})
     day=days.setdefault(today,{})
     if data.get('day')!=today:
@@ -1782,6 +1797,7 @@ def sample(data,stats,identity,keys,now,today):
     clients={}
     prev=data.get('prev',{}) if data.get('id')==identity else {}
     dt=now-data.get('at',now)
+    if flows is None:flows={}
     delta=[0,0]
     for name,val in stats.items():
         fields=name.split('>>>')
@@ -1801,7 +1817,9 @@ def sample(data,stats,identity,keys,now,today):
         if diff<0:diff=val
         if diff:
             day.setdefault(label,[0,0])[idx]+=diff
-            if side=='outbound':delta[idx]+=diff
+            if side=='outbound':
+                delta[idx]+=diff
+                flows[key,idx]=diff
             else:clients.setdefault(label,[0,0])[idx]+=diff
     rate=[int(v/dt) for v in delta] if prev and 0<dt<18 else [0,0]
     rates={k:[int(v/dt) for v in pair] for k,pair in clients.items()} if prev and 0<dt<18 else {}
@@ -1829,7 +1847,12 @@ def tick(child,data):
     keys=read(D/'slots',[])
     raw=sp.check_output(['xray','api','statsquery','-s',API,'-t','2'],timeout=4,stderr=sp.DEVNULL)
     stats={e['name']:int(e.get('value',0)) for e in json.loads(raw).get('stat',[])}
-    sample(data,stats,str(child.pid)+'-'+Path('/proc/%d/stat'%child.pid).read_text().split()[21],keys,time.monotonic(),date.today().isoformat())
+    flows={}
+    sample(data,stats,str(child.pid)+'-'+Path('/proc/%d/stat'%child.pid).read_text().split()[21],keys,time.monotonic(),date.today().isoformat(),flows)
+    try:
+        import beryl_metrics
+        beryl_metrics.account(flows)
+    except Exception:pass
     due=data['at']-data.setdefault('flush',data['at'])>=3600
     write(D/'traffic',data)
     if due:
@@ -2246,7 +2269,7 @@ def switch(b,job,summary):
     if not ok:raise ValueError('preflight')
     phase('route')
     chain=[link.tune(o) for o in via.route(proxy,name,target)]
-    suffix=hashlib.sha256(json.dumps(chain,sort_keys=True).encode()).hexdigest()[:20]
+    suffix=hashlib.sha256(json.dumps([name,target,chain],sort_keys=True).encode()).hexdigest()[:20]
     main=dict(chain[0],tag='live-'+suffix)
     relay=[]
     if len(chain)>1:
@@ -2255,6 +2278,7 @@ def switch(b,job,summary):
         main['streamSettings']=dict(stream,sockopt=dict(stream['sockopt'],dialerProxy=relay[0]['tag']))
         add(b,relay[0])
     health=dict(main,tag='test-'+suffix)
+    b.devices.identify28(main['tag'],name,target)
     add(b,main);add(b,health)
     active=b.read('active.json')
     old=active['routing']
@@ -2744,6 +2768,133 @@ if __name__=='__main__':
     print('\n'.join(found) if found else 'Не удалось подтвердить адрес LuCI. Откройте расширенные настройки в панели GL.iNet.')
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_metrics.py" <<'BERYL_FILE'
+"""Private, bounded traffic and availability rollups, independent of LuCI."""
+import time,json,gzip
+from datetime import date,timedelta
+from pathlib import Path
+from beryl_devices import D,P,read,write,atomic
+
+def load(kind):
+    data=read(D/kind,None)
+    if data is not None:return data
+    try:return json.loads(gzip.decompress((P/(kind+'.gz')).read_bytes()))
+    except Exception:return {}
+
+def save(kind,data,disk=False):
+    write(D/kind,data)
+    if disk:
+        path=P/(kind+'.gz')
+        blob=gzip.compress(json.dumps(data,separators=(',',':')).encode(),compresslevel=3,mtime=0)
+        if not path.exists() or path.read_bytes()!=blob:atomic(path,blob)
+
+def buckets(data,now):
+    day=date.fromtimestamp(now)
+    for k,key,cut in [('m',str(now//60),str(now//60-59)),('h',str(now//3600),str(now//3600-23)),('d',day.isoformat(),(day-timedelta(days=364)).isoformat())]:
+        table=data.setdefault(k,{})
+        if key not in table:
+            for old in list(table):
+                if old<cut or old>key:del table[old]
+        yield table.setdefault(key,{})
+
+def traffic(data,now,flows,owners):
+    for row in buckets(data,now):
+        for (tag,idx),amount in flows.items():
+            label='direct' if tag=='direct' else json.dumps(owners.get(tag,['Без привязки','Неизвестный узел']),ensure_ascii=False)
+            if label!='direct' and label not in row and len(row)>=128:
+                label=json.dumps(['Другие','Остальные узлы'],ensure_ascii=False)
+            pair=row.setdefault(label,[0,0])
+            pair[idx]+=amount
+
+routes=None
+last=0
+def account(flows):
+    global routes,last
+    now=int(time.time())
+    if now<1700000000:return
+    if routes is None:routes=load('routes28')
+    traffic(routes,now,flows,read(D/'owners28',{}))
+    if now//60!=last:
+        save('routes28',routes)
+        last=now//60
+
+def sync():
+    if routes is not None:save('routes28',routes,True)
+
+def observe(data,now,wan,vpn,temp,ram):
+    for row in buckets(data,now):
+        for k,v in zip(('wan','vpn','temp','ram'),(wan,vpn,temp,ram)):
+            if v is None:continue
+            a=row.setdefault(k,[0,0])
+            a[0]+=v;a[1]+=1
+
+def sensors():
+    temp=ram=None
+    try:
+        v=int(Path('/sys/class/thermal/thermal_zone0/temp').read_text())/1000
+        if -40<=v<=150:temp=round(v,1)
+    except Exception:pass
+    try:
+        m={s.split(':')[0]:int(s.split()[1]) for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith(('MemTotal:', 'MemAvailable:'))}
+        ram=round(100*(1-m['MemAvailable']/m['MemTotal']),1)
+    except Exception:pass
+    return temp,ram
+
+def monitor():
+    import beryl_health as h
+    data=load('monitor28')
+    started=False
+    last=time.monotonic()
+    # Allow startup to complete before testing the control port.
+    while (time.monotonic()-last<120 and read(P/'settings',{}).get('enabled')
+           and not read(D/'status',{}).get('ready')):
+        time.sleep(3)
+    while True:
+        start=time.monotonic()
+        try:
+            now=int(time.time())
+            cfg=read(P/'settings',{})
+            if now>=1700000000:
+                wan=h.internet()
+                vpn=h.online(10809) if cfg.get('enabled') else None
+                if not vpn and start-last<120 and not (D/'confirmed').exists() and not started:
+                    vpn=None
+                if vpn or start-last>=120:started=True
+                observe(data,now,wan,vpn,*sensors())
+                disk=start-last>=3600
+                save('monitor28',data,disk)
+                if disk:last=start
+        except Exception:pass
+        time.sleep(max(1,60-time.monotonic()+start))
+
+def report():
+    data=load('routes28')
+    health=load('monitor28')
+    now=int(time.time())
+    result={}
+    for k,count,step in [('m',60,60),('h',24,3600),('d',365,86400)]:
+        points=[]
+        for i in reversed(range(count)):
+            key=(date.fromtimestamp(now)-timedelta(days=i)).isoformat() if k=='d' else str(now//step-i)
+            label=key if k=='d' else time.strftime('%H:%M',time.localtime(int(key)*step))
+            row=data.get(k,{}).get(key,{})
+            totals=[0,0]
+            for name,pair in row.items():totals[int(name=='direct')]+=sum(pair)
+            points.append([label,*totals,health.get(k,{}).get(key,{}),bool(row)])
+        result[k]=points
+    # Return aggregated owners only, never per-minute histories of each node.
+    result['owners']={}
+    for period in (1,7,30,365):
+        out={}
+        for key,*_ in result['d'][-period:]:
+            for owner,pair in data.get('d',{}).get(key,{}).items():
+                if owner=='direct':continue
+                a=out.setdefault(owner,[0,0])
+                for i in (0,1):a[i]+=pair[i]
+        result['owners'][str(period)]=[[*json.loads(k),*v] for k,v in sorted(out.items(),key=lambda x:-sum(x[1]))]
+    return result
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_plus.py" <<'BERYL_FILE'
 import fcntl,json,time,subprocess,sys
 from pathlib import Path
@@ -3081,7 +3232,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.27.0-r2'
+VERSION='1.28.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4272,7 +4423,12 @@ try:
     except Exception:
      print('{"error":"devices"}')
      sys.exit()
-   print(json.dumps(dev.report(str(args.get('sites',''))[:17]) if args['action']=='usage' else dev.state()))
+   if args['action']=='usage':
+    import beryl_metrics
+    result=dev.report(str(args.get('sites',''))[:17])
+    result['metrics']=beryl_metrics.report()
+   else:result=dev.state()
+   print(json.dumps(result))
    sys.exit()
   if args.get('action','').startswith('ts_'):
    import beryl_ts
@@ -4835,6 +4991,62 @@ return view.extend({
    }
    return Object.values(months);
   }
+  let span28='m';
+  const ranges28=[['m','Час'],['h','24 часа'],['7','Неделя'],['30','Месяц'],['365','Год']];
+  const rangeButtons28=ranges28.map(([key,title])=>btn14(title,()=>{span28=key;renderStats16()}));
+  function forecast28(q,used,days){
+   const parts=[];
+   if(q.expire){
+    const left=Math.ceil((q.expire-Date.now()/1000)/86400);
+    if(left<=7)parts.push(left<=0?'Срок истёк':'До окончания ≤ 7 дней');
+   }
+   if(q.total>0&&q.download!=null&&q.upload!=null){
+    const rest=Math.max(0,q.total-q.download-q.upload);
+    parts.push('Остаток '+bytes16(rest));
+    if(rest<=q.total*.2)parts.push('⚠ Осталось не более 20%');
+    if(days>=3&&used>0){
+     const n=Math.ceil(rest*days/used);
+     parts.push('Примерно '+n+' дн. при текущем расходе');
+     if(n<=3)parts.push('⚠ Лимит близко');
+    }else parts.push('Прогноз после трёх дней с данными');
+   }else parts.push('Провайдер не передал остаток трафика');
+   return parts.join(' · ');
+  }
+  function metrics28(m,rows,chart,card){
+   if(!m)return;
+   const points=m[span28]||m.d.slice(-Number(span28));
+   rangeButtons28.forEach((b,i)=>b.className='btn cbi-button'+(span28===ranges28[i][0]?' cbi-button-apply':''));
+   rows.push(E('h3',{},'История канала и роутера'),E('div',{style:group},rangeButtons28),
+    E('small',{},points[0][0]+' — '+points.at(-1)[0]+' · VPN и напрямую'),
+    chart(points.map(p=>[p[1],p[2],p[0]]),bytes16));
+   const cards=[];
+   for(const [key,title,unit] of [['wan','Интернет','%'],['vpn','Доступность VPN','%'],['temp','Температура',' °C'],['ram','Занято RAM','%']]){
+    const factor=['wan','vpn'].includes(key)?100:1;
+    let sum=0,count=0;
+    const series=points.map(p=>{
+     const [a,n]=p[3][key]||[0,0];sum+=a;count+=n;
+     return n?factor*a/n:null;
+    });
+    const avg=count?(factor*sum/count).toFixed(1)+unit:'Нет данных';
+    const warning=count&&(key==='temp'&&series.at(-1)>=85||key==='ram'&&series.at(-1)>=90);
+    cards.push(E('div',{style:'flex:1 1 235px;min-width:0;padding:10px;border:1px solid #8885;border-radius:6px'},[
+     E('strong',{},title+' · '+avg),E('div',{style:'display:flex;height:52px;align-items:end;margin:8px 0'},series.map((v,i)=>E('span',{title:points[i][0]+' · '+(v==null?'нет замера':v.toFixed(1)+unit),style:'flex:1;height:'+(v==null?2:Math.min(100,Math.max(4,v)))+'%;background:'+(v==null?'#8885':v===0?'#d85c46':factor===100?'#109779':'#3179d7')}))),
+     E('small',{},(warning?'⚠ Высокое значение · ':'')+'Замеров '+count+(series.at(-1)!=null?' · последний интервал '+series.at(-1).toFixed(1)+unit:''))]));
+   }
+   rows.push(E('div',{style:group},cards),E('small',{},'Средние по замерам. Серым отмечены пропуски. Выключенный VPN исключён. Новая история собирается с версии 1.28.0.'));
+   rows.push(E('h3',{},'Подписки и серверы · '+(period16===1?'сегодня':period16+' дн.')));
+   const list=m.owners[period16],week=m.owners[7],days=m.d.slice(-7).filter(p=>p[4]).length;
+   const profiles=new Set([...(last.catalog||[]).map(g=>g.profile),...list.map(a=>a[0])]);
+   for(const profile of profiles){
+    const subset=list.filter(a=>a[0]===profile);
+    const total=a=>a.reduce((s,r)=>s+r[2]+r[3],0);
+    const entry=(last.catalog||[]).find(g=>g.profile===profile);
+    rows.push(E('h4',{},profile+' · '+bytes16(total(subset))));
+    if(entry)rows.push(E('p',{},forecast28(entry.quota||{},total(week.filter(a=>a[0]===profile)),days)));
+    for(const [,name,down,up] of subset)rows.push(E('div',{style:group+';justify-content:space-between;border-bottom:1px solid #8884;padding:6px 0'},[E('span',{},name),E('span',{},'↓ '+bytes16(down)+' · ↑ '+bytes16(up))]));
+   }
+   rows.push(E('small',{},'Оценка по расходу этого роутера за последние 7 дней и остатку на момент обновления подписки. В цепочке учитывается выходной узел. Период выбирается сверху.'));
+  }
   const statButtons=[1,7,30,365].map((n,i)=>btn14(['Сегодня','7 дней','30 дней','365 дней'][i],()=>{period16=n;renderStats16()}));
   const statsBox=E('div',{class:'cbi-section'},[E('h3',{},'Статистика трафика'),E('div',{style:group},statButtons),statRows,
    E('h3',{},'Трафик устройства'),picker,details17,
@@ -4848,7 +5060,7 @@ return view.extend({
    const blue='#3179d7',green='#109779',card=(name,value,color)=>E('div',{style:'flex:1 1 130px;padding:13px;border:1px solid #8884;border-top:3px solid '+color+';border-radius:6px'},[E('small',{},name),E('div',{style:'font-size:1.35em;font-weight:600;margin-top:5px'},value)]);
    function chart(arr,fmt){
     const peak=Math.max(1,...arr.map(a=>a[0]+a[1]));
-    return E('div',{style:'height:104px;display:flex;align-items:flex-end;gap:2px;border-bottom:1px solid #8886;margin:10px 0;background:linear-gradient(transparent 49%,#8882 50%,transparent 51%)'},arr.map(a=>E('div',{style:'flex:1;display:flex;flex-direction:column;justify-content:end;height:100%',title:(a[2]||'')+' '+fmt(a[0])+' / '+fmt(a[1])},[0,1].map(i=>E('div',{style:'height:'+100*a[i]/peak+'%;background:'+(i?green:blue)})))));
+    return E('div',{style:'height:104px;display:flex;align-items:flex-end;gap:'+(arr.length>100?0:2)+'px;border-bottom:1px solid #8886;margin:10px 0;background:linear-gradient(transparent 49%,#8882 50%,transparent 51%)'},arr.map(a=>E('div',{style:'flex:1;display:flex;flex-direction:column;justify-content:end;height:100%',title:(a[2]||'')+' '+fmt(a[0])+' / '+fmt(a[1])},[0,1].map(i=>E('div',{style:'height:'+100*a[i]/peak+'%;background:'+(i?green:blue)})))));
    }
    const rows=[E('p',{},'Начало учёта: '+(data.first||'ожидаем данные')),E('div',{style:group},[card('Всего',bytes16(total),'#888'),card('VPN',bytes16(sum('vpn')),blue),card('Напрямую',bytes16(sum('direct')),green)]),
     E('h4',{},'Скорость сейчас'),E('div',{style:group},[card('↓ Получено',speeds16(now[0]),blue),card('↑ Отправлено',speeds16(now[1]),green)]),
@@ -4857,6 +5069,7 @@ return view.extend({
     const timeline=buckets17(data.timeline);
     rows.push(E('h4',{},(period16===365?'По месяцам':'По дням')+' · VPN и напрямую'),chart(timeline.map(a=>[a[1],a[2],a[0]]),bytes16),E('div',{style:group+';justify-content:space-between'},[E('small',{},timeline[0][0]),E('small',{},timeline[timeline.length-1][0])]));
    }
+   metrics28(data.metrics,rows,chart,card);
    rows.push(E('h4',{},'По устройствам'));
    const dev=device16.dev||{},keys=Array.from(new Set([...Object.keys(items),...Object.keys(dev)])).filter(k=>!['vpn','direct'].includes(k)).sort((a,b)=>sum(b)-sum(a));
    for(const k of keys){
@@ -5250,7 +5463,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.27.0-r2'
+logstep 'Начало установки 1.28.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
