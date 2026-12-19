@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=ffac64d01ccfc933f3cfd0bafd7ec07742ce33d2f30ff31417050b8ff4e6d414
+sha=ba6e8053b6bc08972ab394d2d4cc2bd1928f4b6ca0403a06d3e074508e1d44af
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -241,7 +241,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.12.0-r1'
+version='2.13.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -286,7 +286,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.12.0-r1
+pkgver = 2.13.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -300,7 +300,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.12.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.13.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -5802,7 +5802,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.12.0-r1'
+VERSION='2.13.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -19352,12 +19352,33 @@ return view.extend({
       if(id!==serial23||!active23)return;
       try{rows.push([ip,await requestFleet({op:'status',ip})])}catch(e){rows.push([ip,null])}
      }
-     if(id===serial23&&active23){boardRender23(rows);total23(rows)}
-    }catch(e){reset211();reset210();sources210=[];stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
+     if(id===serial23&&active23){boardRender23(rows);total23(rows);targets212(rows,true)}
+    }catch(e){if(id!==serial23)return;targets212([]);render213([]);reset211();reset210();sources210=[];stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
     finally{if(id===serial23)schedule23()}
    },30000);
   }
+  const cards213=E('div',{'aria-label':'Сводка роутеров',style:'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:10px;margin:12px 0'});
+  function summary213(rows){
+   const percent=v=>Number.isFinite(v)&&v>=0&&v<=100?Math.round(v)+'%':'—';
+   return rows.map(([ip,r])=>{
+    const name=ip||'Этот роутер',status=!r?'Нет ответа':r.restricted?'Ограниченный доступ':'Доступен';
+    const vpn=r?.switching===true?'Переключение':r?.enabled===false?'Выключен':
+     r?.enabled!==true?'Нет данных':r.ready===true?'Готов':r.ready===false?'Не готов':'Нет данных';
+    return {name,status,vpn,version:r?.update?.version||'—',
+     load:r&&!r.restricted?'CPU '+percent(r.cpu)+' · ОЗУ '+percent(r.ram):''};
+   });
+  }
+  function render213(rows){
+   cards213.replaceChildren(...summary213(rows).map(({name,status,vpn,version,load},i)=>{
+    const [ip,r]=rows[i],alias=ip&&!r?.restricted&&r?.alias;
+    const card=E('div',{style:'padding:10px 12px;min-width:0;overflow-wrap:anywhere;border:1px solid #8885;border-radius:8px;border-left:4px solid '+(!r?'#b86b38':vpn==='Готов'?'#149b86':'#888')});
+    card.append(E('strong',{},[document.createTextNode(alias?alias+' · '+name:name)]),E('div',{},status+' · VPN · '+vpn),
+     E('small',{},[document.createTextNode(['Версия '+version,load].filter(Boolean).join(' · '))]));
+    return card;
+   }));
+  }
   function total23(rows){
+   render213(rows);
    const ok=rows.map(v=>v[1]).filter(Boolean),sum=k=>trafficFleet(ok.reduce((s,r)=>s+(r.usage?.[k]||0),0));
    fleetTotal.textContent='Доступно '+ok.length+' из '+rows.length+(ok.some(r=>r.restricted)?' · трафик только доступных сводок':'')+' · до 365 дней · VPN '+sum('vpn')+' · напрямую '+sum('direct');
   }
@@ -19414,8 +19435,11 @@ return view.extend({
   const trafficFleet=n=>(n/1048576).toFixed(1)+' МиБ';
   async function loadFleet(){
    reset211();reset210();sources210=[];
-   ++serial23;clearTimeout(timer23);schedule23();
+   const id=++serial23;clearTimeout(timer23);
+   targets212([]);render213([]);fleetRows.replaceChildren();fleetTotal.textContent='Загрузка…';
+   try{
    const a=await requestFleet({op:'list'});
+   if(id!==serial23)return;
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Основной контроллер не назначен');
    permissions23(a);peers28(a.nodes);
    fleetRows.replaceChildren();
@@ -19427,7 +19451,8 @@ return view.extend({
     if(ip)buttons.append(fleetButton('Забыть',async()=>{if(confirm('Убрать '+ip+' из списка?')){await requestFleet({op:'remove',ip});await loadFleet()}}));
     let r;
     try{r=ip?await requestFleet({op:'status',ip}):a.local}
-    catch(e){rows.push([ip,null]);card.append(E('strong',{},ip+' · нет связи'),buttons);if(a.plans[ip])sync24(card,ip,null,a);continue}
+    catch(e){if(id!==serial23)return;rows.push([ip,null]);card.append(E('strong',{},ip+' · нет связи'),buttons);if(a.plans[ip])sync24(card,ip,null,a);continue}
+    if(id!==serial23)return;
     const u=r.update,c=r.counts;
     rows.push([ip,r]);
     if(r.restricted){
@@ -19464,8 +19489,11 @@ return view.extend({
     }));
     card.append(buttons);
    }
-   total23(rows);boardRender23(rows);schedule23();
-   targets212(rows);
+   total23(rows);boardRender23(rows);targets212(rows);
+   }catch(e){
+    if(id!==serial23)return;
+    fleetTotal.textContent='Сводка недоступна';throw e;
+   }finally{if(id===serial23)schedule23()}
   }
   const first212=E('select',{'aria-label':'Тестовый роутер'}),choices212=E('div',{style:group}),
    result212=E('p',{'aria-live':'polite'}),warning212=E('small',{'aria-live':'polite'}),
@@ -19490,12 +19518,13 @@ return view.extend({
    start212.disabled=first212.disabled;
    for(const {mark} of fleetTargets)mark.disabled=locked212;
   }
-  function targets212(rows){
+  function targets212(rows,preserve=false){
+   const selected=new Set(preserve?fleetTargets.filter(t=>t.mark.checked).map(t=>t.ip):[]);
    choices212.replaceChildren();fleetTargets=[];
    for(const [ip,r] of rows){
     if(!ip||!r||r.restricted||!r.rights?.includes('update')||!r.rights.includes('diagnose'))continue;
     const mark=E('input',{type:'checkbox',change:select212}),name=r.alias?r.alias+' · '+ip:ip;
-    fleetTargets.push({ip,mark,name});
+    mark.checked=selected.has(ip);fleetTargets.push({ip,mark,name});
     choices212.append(E('label',{},[mark,' '+name+(r.update?.busy?' · занят':'')]));
    }
    if(!fleetTargets.length)choices212.textContent='Нет доступных получателей с обоими разрешениями.';
@@ -19512,7 +19541,7 @@ return view.extend({
     locked212=!!r.busy;stop212.disabled=!locked212;
     const left=Math.max(0,Math.ceil(Number(r.remaining)||0));
     result212.textContent=[phases[r.phase],r.ip,r.version,r.phase==='observe'?'осталось '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'):'',
-     r.message,r.ips?.length?'Очередь — '+r.ips.join(' → '):'',r.passed?.length?'Успешно — '+r.passed.join(', '):''].filter(Boolean).join(' · ');
+     r.message===phases[r.phase]?'':r.message,r.ips?.length?'Очередь — '+r.ips.join(' → '):'',r.passed?.length?'Успешно — '+r.passed.join(', '):''].filter(Boolean).join(' · ');
     warning212.textContent='';select212();
     if(locked212||r.phase==='stopped')panel212.open=true;
    }catch(e){
@@ -19530,7 +19559,7 @@ return view.extend({
    if(!confirm('Установить подписанные обновления в порядке '+ips.join(' → ')+'? На каждом роутере возможен перерыв связи.'))return;
    await poll212('start',ips);
   }
-  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
+  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,cards213,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet)]),panel212,
    history211,map210,rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
@@ -19617,7 +19646,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.12.0-r1'
+logstep 'Начало установки 2.13.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
