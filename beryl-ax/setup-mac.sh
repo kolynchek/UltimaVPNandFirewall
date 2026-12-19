@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=b5e731c6390af75e9d1418d2a8c616c996dfff4ddbdfc6598dd58f249d5118d8
+sha=3a32a127c101389e646d9e55cd2708b55151140f89203b1dd9b7ad7f67bc3b76
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.2-r1
+pkgver = 1.17.3-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.17.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -469,6 +469,10 @@ while True:
     time.sleep(5)
 server.socket=ctx.wrap_socket(server.socket,server_side=True,do_handshake_on_connect=False)
 Handler.timeout=8
+try:
+    import beryl_ts
+    threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
+except ImportError: pass
 server.serve_forever()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
@@ -1481,7 +1485,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.2-r1'
+VERSION='1.17.3-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2127,7 +2131,8 @@ def read():
     s=d.get('BackendState','Unknown')
     u=d.get('AuthURL') or ''
     login=u if s in ('NeedsLogin','Starting','NoState') and re.fullmatch(r'https://login\.tailscale\.com/a/[A-Za-z0-9_-]{1,256}',u) else ''
-    return dict(state=s,login=login,ip=', '.join(d.get('TailscaleIPs') or []),
+    return dict(state=s,login=login,wanted=prefs.get('WantRunning') is True,
+                connected=node.get('Online'),ip=', '.join(d.get('TailscaleIPs') or []),
                 name=prefs.get('Hostname') or '',dns=bool(prefs.get('CorpDNS')),
                 routes=bool(prefs.get('RouteAll')),shield=bool(prefs.get('ShieldsUp')),
                 online=sum(1 for peer in (d.get('Peer') or {}).values() if peer.get('Online')),
@@ -2159,6 +2164,8 @@ def manage(action,raw):
         except OSError: pass
         try: result['boot']=run('uci','-q','get','tailscale.settings.enabled')=='1' and sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)==0
         except sp.SubprocessError: result['boot']=False
+        try: result['recovery']=(DIR/'ts-recovery').read_text()
+        except OSError: pass
         if Path('/var/run/tailscale/tailscaled.sock').exists():
             try: result.update(read())
             except Exception: result['state']='Unavailable'
@@ -2221,6 +2228,56 @@ def work(action,settings):
 if __name__=='__main__':
     try: work(sys.argv[1],json.loads(sys.argv[2]))
     except Exception: write_msg('Команда Tailscale не выполнена. Проверьте подключение к интернету и настройки службы GL.iNet.')
+
+# The panel runs independently of the Xray worker, including when VPN is off.
+def needs_recovery():
+    if not all(Path(f).is_file() for f in (INIT,CLI[0])):return False
+    if run('uci','-q','get','tailscale.settings.enabled')!='1':return False
+    run(INIT,'enabled')
+    try:
+        s=read()
+    except (sp.SubprocessError,ValueError,OSError):
+        return True
+    if not s['wanted'] or s['login']:return False
+    return s['state'] in ('Starting','NoState') or (s['state']=='Running' and s['connected'] is False)
+
+class Recovery:
+    def __init__(self):
+        self.failures=0
+        self.retry=0
+        self.delay=180
+        self.healthy=0
+
+    def check(self,now,wan):
+        if not needs_recovery():
+            self.failures=0
+            self.healthy+=1
+            if self.healthy>=10:self.delay=180
+            return
+        self.healthy=0
+        if now<self.retry or not wan():
+            self.failures=0
+            return
+        self.failures+=1
+        if self.failures<3:return
+        guard=lock()
+        if not guard:return
+        with guard:
+            self.failures=0
+            if not needs_recovery():return
+            self.retry=now+self.delay
+            self.delay=min(1800,self.delay*2)
+            run(INIT,'restart',timeout=30)
+            (DIR/'ts-recovery').write_text(time.strftime('%d.%m %H:%M:%S'))
+            sp.run(['logger','-t','beryl','Tailscale recovery: service restarted'],timeout=3)
+
+def watchdog():
+    from beryl_health import internet
+    recovery=Recovery()
+    while True:
+        time.sleep(30)
+        try:recovery.check(time.monotonic(),internet)
+        except Exception:recovery.failures=0
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec/rpcd"
 cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
@@ -2621,13 +2678,14 @@ return view.extend({
   function tsDraw(s){
    if(!tsActive)return;
    const labels={Disabled:'Выключен',Missing:'Пакет Tailscale не установлен',NeedsLogin:'Требуется вход',NeedsMachineAuth:'Подтвердите устройство в консоли Tailscale',Running:'Подключён',Stopped:'Отключён',Starting:'Подключение…',NoState:'Запуск…',Unavailable:'Служба не отвечает'};
+   if(s.state==='Running'&&s.connected===false)labels.Running='Нет связи с Tailscale';
    tsTitle.textContent='Tailscale · '+(labels[s.state]||'Проверка…')+(s.busy?' · выполняется команда':'');
    tsDetail.textContent=[s.version,s.device,s.ip,s.state==='Running'?'Устройств онлайн: '+s.online:'',s.boot?'Автозапуск включён':'Автозапуск выключен'].filter(Boolean).join(' · ');
    if(!s.busy&&(!tsDirty||tsReload)&&s.name!==undefined){
     tsName.value=s.name;tsDns.checked=s.dns;tsRoutes.checked=s.routes;tsShield.checked=s.shield;tsDirty=false;tsReload=false;
    }
 
-   tsNote.textContent=s.message||'';
+   tsNote.textContent=[s.message,s.recovery?'Автоперезапуск службы · '+s.recovery:''].filter(Boolean).join(' · ');
    const visible={connect:!['Running','Missing','NeedsMachineAuth'].includes(s.state),save:s.state==='Running',disconnect:['Running','Starting','NeedsLogin','NeedsMachineAuth'].includes(s.state),logout:['Running','Stopped','NeedsMachineAuth'].includes(s.state),disable:s.boot||!['Disabled','Missing'].includes(s.state)};
    for(const [k,b] of Object.entries(tsButtons)){b.style.display=visible[k]?'':'none';b.disabled=!!s.busy}
    for(const el of [tsName,tsDns,tsRoutes,tsShield])el.disabled=!!s.busy||s.state==='Missing';
@@ -2875,7 +2933,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.2-r1'
+logstep 'Начало установки 1.17.3-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
@@ -2993,6 +3051,18 @@ payload=Path(sys.argv[1]).read_bytes()
 ROOT.mkdir(mode=0o700,exist_ok=True)
 write(ROOT/'current',json.dumps(dict(version=VERSION,installer=base64.b64encode(payload).decode(),sha256=hashlib.sha256(payload).hexdigest())).encode())
 RECORD
+fi
+# Apply on next Tailscale start. Preserve a remote LuCI session during installation.
+tsinit=/etc/init.d/tailscale
+if [ -f "$tsinit" ] && [ "$(sha256sum "$tsinit" | cut -d' ' -f1)" = c464c10c9ce458ed33612ae5599f28dac15f03b103b51cecb3252f52079d079b ]; then
+ sed 's/procd_set_param env TS_DEBUG_FIREWALL_MODE=auto$/& TS_FORCE_NOISE_443=true/' "$tsinit" >"$W/tsinit"
+ if [ "$(sha256sum "$W/tsinit"|cut -d' ' -f1)" = 7c3a9c09621efca6aee84eb7b5ba3dbd0df2a50c0ea318fb1b56d9b09b5534f2 ] && sh -n "$W/tsinit"; then
+  cp -p "$tsinit" /etc/beryl/tailscale-init.orig
+  cp "$W/tsinit" "$tsinit.173"
+  chmod 755 "$tsinit.173"
+  mv "$tsinit.173" "$tsinit"
+  logstep 'Tailscale HTTPS 443 при следующем запуске'
+ fi
 fi
 logstep 'Установка завершена'
 echo 'Kolynchek VPN установлен. Автозапуск S99 включён.'
