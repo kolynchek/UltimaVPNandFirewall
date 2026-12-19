@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=935ddbec721dd8e71a82e03b1db0625f37ec8c2a5fc25aab5b454e5f3e9a56fc
+sha=1b7695277427978cab2db698926f5733fd7199092e1a272068a1ee63a40f89ae
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.4-r1
+pkgver = 1.17.5-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.4-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.17.5-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1485,7 +1485,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.4-r1'
+VERSION='1.17.5-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2267,7 +2267,7 @@ def record(reason,now,restarted=False):
         return
     if reason:
         if not pending:
-            pending=data['pending']=dict(start=int(time.time()),tick=now,boot=BOOT,reason=reason,restarts=0)
+            pending=data['pending']=dict(start=int(time.time()-max(0,time.monotonic()-now)),tick=now,boot=BOOT,reason=reason,restarts=0)
         elif not restarted:return
         if restarted:pending['restarts']+=1
     elif pending:
@@ -2288,6 +2288,10 @@ class Recovery:
         self.retry=0
         self.delay=180
         self.healthy=0
+        # tmpfs survives panel restarts but is cleared by a router reboot.
+        self.marker=DIR/'ts-online-this-boot'
+        self.online_seen=self.marker.exists()
+        self.first_failure=None
 
     def check(self,now,wan):
         reason=problem()
@@ -2296,8 +2300,18 @@ class Recovery:
         if not guard:return
         with guard:
             if reason and not needs_recovery():return
-            try:record(reason if available else 'Нет доступа к интернету',now)
-            except OSError:pass
+            if reason=='' and not self.online_seen:
+                self.online_seen=True
+                try:self.marker.touch()
+                except OSError:pass
+            # During startup, wait for an actual connection or a confirmed
+            # service failure with working WAN. Do not persist normal startup.
+            if self.online_seen or reason is None:
+                try:record(reason if available else 'Нет доступа к интернету',now)
+                except OSError:pass
+            elif not available:
+                self.failures=0
+                return
         if not reason:
             self.failures=0
             self.healthy+=1
@@ -2307,6 +2321,7 @@ class Recovery:
         if now<self.retry or not available:
             self.failures=0
             return
+        if not self.failures:self.first_failure=now
         self.failures+=1
         if self.failures<3:return
         guard=lock()
@@ -2317,7 +2332,7 @@ class Recovery:
             self.retry=now+self.delay
             self.delay=min(1800,self.delay*2)
             run(INIT,'restart',timeout=30)
-            record(reason,now,restarted=True)
+            record(reason,self.first_failure if not self.online_seen else now,restarted=True)
             sp.run(['logger','-t','beryl','Tailscale recovery: service restarted'],timeout=3)
 
 def watchdog():
@@ -3005,7 +3020,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.4-r1'
+logstep 'Начало установки 1.17.5-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
