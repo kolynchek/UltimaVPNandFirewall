@@ -1,6 +1,6 @@
 # UltimaVPNandFirewall
 
-**[Beryl AX GL-MT3000 и Beryl 7 GL-MT3600BE — Kolynchek VPN 2.1.1 для OpenWrt 24 и 25](beryl-ax/README.md)**
+**[Beryl AX GL-MT3000 и Beryl 7 GL-MT3600BE — Kolynchek VPN 2.2.0 для OpenWrt 24 и 25](beryl-ax/README.md)**
 
 ## Полная установка Kolynchek VPN одной командой
 

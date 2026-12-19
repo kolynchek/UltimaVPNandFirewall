@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=197c6fd2cdf1ce63869fcc95be720333dcaef029ca0dac3d547ec016c879bcf1
+sha=8bc94bfb5ed2b9b870487c7bb82729e990698cca241936f2499d81d0bf6c1c80
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -146,7 +146,7 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:]==['opkg']
-version='2.1.1-r1'
+version='2.2.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -190,7 +190,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.1.1-r1
+pkgver = 2.2.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -204,7 +204,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.1.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.2.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -428,6 +428,13 @@ def queue27(new,reason):
     health_status='Подготовка маршрута'
     return True
 
+def remote_pick(profile,server):
+    if pending or profile not in cfg['profiles']:return False
+    new=dict(cfg,current=profile,server=server,enabled=True)
+    new.pop('preferred',None)
+    new.pop('home',None)
+    return queue27(new,'manual')
+
 def finish27():
     global pending,cfg,next_test,fails,offset,health_status,recoveries,probe_at
     if not pending:return False
@@ -638,7 +645,7 @@ class Panel(HTTPServer):
     def service_actions(self):
         global next_test,health_status
         if finish27():return
-        beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)))
+        beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)),remote_pick)
         # Run the existing locked catalogue worker even when LuCI is closed.
         if time.monotonic()>=self.next_catalog:
             self.next_catalog=time.monotonic()+60
@@ -2443,6 +2450,7 @@ BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_fleet.py" <<'BERYL_FILE'
 """Opt-in controller and pinned TLS agent restricted to tailscale0."""
+from pathlib import Path
 import hashlib,hmac,ipaddress,json,queue,re,secrets,socket,ssl,subprocess,time
 import beryl_devices as dev,beryl_update as upd,beryl_sites as sites,beryl_features as rules,beryl_groups
 from beryl_devices import P,D,read,write
@@ -2464,19 +2472,74 @@ def digest(x):
 def config():
     return dict(sites=sites.load(),groups=rules.groups(),profiles=read(P/'settings',{}).get('profiles',{}))
 
+def overview():
+    cfg=read(P/'settings',{})
+    state=read(D/'handover',{})
+    access=read(ACCESS,{})
+    uptime=Path('/proc/uptime')
+    release=Path('/etc/openwrt_release')
+    version=next((v.split('=',1)[1].strip("'\"") for v in release.read_text().splitlines() if v.startswith('DISTRIB_RELEASE=')),'') if release.exists() else ''
+    return dict(center=22,control=bool(access.get('control')),model=Path('/tmp/sysinfo/model').read_text().strip() if Path('/tmp/sysinfo/model').exists() else '',
+                release=version,uptime=int(float(uptime.read_text().split()[0])) if uptime.exists() else 0,
+                profile=cfg.get('current',''),server=cfg.get('server',''),auto=cfg.get('auto',True),
+                switching=bool(state.get('busy')),route=digest([cfg.get(k) for k in ('current','server','profiles','enabled')]))
+
+def targets():
+    import beryl_catalog as catalog
+    result=[]
+    for name,url in config()['profiles'].items():
+        entries=catalog.read(url).get('entries',[])
+        for label,index in dev.options([e['name'] for e in entries]).items():
+            if entries[index].get('proxy'):result.append([name,label])
+    return result
+
+def diagnostic():
+    d=read(D/'diag',{})
+    if d.get('mode') not in ('network','quick'):return {}
+    # Do not forward public IPs, DNS answers, logs or custom diagnostic requests.
+    rows=[[key,('ok' if v[0] is True else 'fail' if v[0] is False else 'warn')] for key,v in d.get('rows',{}).items()]
+    return dict(rows=rows,time=d.get('time',''),mode=d['mode'],running=bool(d.get('running')),error=bool(d.get('error')))
+
+def detail():
+    data=overview()
+    data['diag']=diagnostic()
+    clients=list(dev.discover().values())
+    data['online']=sum(bool(v.get('online')) for v in clients)
+    if data['control']:
+        pool=targets()
+        data['pool']=pool[:120]
+        data['total']=len(pool)
+        data['clients']=[dict(name=v['name'][:63],ip=v['ip']) for v in clients if v.get('online')][:64]
+    return data
+
 def status():
     c=config()
     days=dev.history().get('days',{})
     usage={k:sum(sum(v.get(k,[])) for v in days.values()) for k in ('vpn','direct')}
     cfg=read(P/'settings',{})
     st=read(D/'status',{})
-    return dict(ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
+    return dict(**overview(),ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
                 enabled=bool(cfg.get('enabled')),message=st.get('message','') if cfg.get('enabled') else 'VPN выключен')
 
-def execute(x,commit):
+def execute(x,commit,pick=None):
     op=x['op']
     if op=='status':return status()
+    if op=='detail':return detail()
+    if op=='progress':return dict(diag=diagnostic(),**overview())
     if upd.status()['busy']:return dict(problem='Идёт обновление')
+    if op=='diagnose':
+        import beryl_diag
+        if x['mode'] not in ('quick','network'):raise ValueError()
+        if overview()['switching'] or not beryl_diag.start(x['mode']):return dict(problem='Узел занят. Проверьте сводку.')
+        return dict(ok=True)
+    if op=='pick':
+        state=overview()
+        if not state['control'] or not pick:return dict(problem='Включите управление сервером на получателе.')
+        if state['route']!=x['route'] or state['switching'] or read(D/'diag',{}).get('running'):
+            return dict(problem='Состояние изменилось или идёт проверка. Обновите сводку.')
+        if [x['profile'],x['server']] not in targets():return dict(problem='Сервер отсутствует в каталоге.')
+        if not pick(x['profile'],x['server']):return dict(problem='Переключение недоступно. Проверьте VPN и закрепления устройств.')
+        return dict(ok=True)
     if op in ('check','install','rollback'):
         if op!='check':
             s=upd.status()
@@ -2503,12 +2566,12 @@ def execute(x,commit):
     else:raise ValueError()
     return status()
 
-def tick(commit):
+def tick(commit,pick=None):
     try:x,key,out,limit=jobs.get_nowait()
     except queue.Empty:return
     try:
         if time.monotonic()>limit or read(ACCESS,{})!=key:raise ValueError()
-        out.put(execute(x,commit))
+        out.put(execute(x,commit,pick))
     except Exception:out.put(dict(problem='Проверьте параметры, каталоги серверов и доступность обновления'))
 
 def transfer(s,data):
@@ -2582,7 +2645,11 @@ def action(x):
         if addr==ip(x['ip']):raise ValueError()
         write(ACCESS,dict(ip=x['ip'],hash=digest(token)))
         return dict(code=' '.join((addr,pin,token)))
-    if op=='revoke':ACCESS.unlink(missing_ok=True)
+    if op=='control':
+        access=read(ACCESS,{})
+        if not access or access['ip']!=x['owner'] or type(x['allow']) is not bool:raise ValueError()
+        write(ACCESS,dict(access,control=x['allow']))
+    elif op=='revoke':ACCESS.unlink(missing_ok=True)
     elif op=='add':
         addr,pin,token=x['code'].split()
         if ip(addr)==own() or not all(re.fullmatch('[a-f0-9]{64}',v) for v in (pin,token)):raise ValueError()
@@ -2593,7 +2660,7 @@ def action(x):
         nodes.pop(x['ip'],None)
         write(NODES,nodes)
     elif op!='list':
-        if op not in ('status','check','install','rollback','sync'):raise ValueError()
+        if op not in ('status','check','install','rollback','sync','detail','progress','diagnose','pick'):raise ValueError()
         if op=='sync':x['value']=config()[x['kind']]
         return call(nodes[x['ip']],x)
     try:addr=own()
@@ -4021,7 +4088,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.1.1-r1'
+VERSION='2.2.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -16908,10 +16975,61 @@ return view.extend({
    catch(e){fleetNote.textContent=e.message||'Нет ответа. Проверьте Tailscale, код и доступ к TCP 9444.'}
    finally{fleetBusy=false}
   }},label);
+  const access22=E('div');
+  function center22(card,ip,r){
+   if(r.center!==22){card.append(E('p',{},'Для управления обновите узел до 2.2.0'));return}
+   const status=E('p'),box=E('div'),tools=E('div',{style:group});
+   const show=s=>status.textContent=[s.model,'OpenWrt '+s.release,'В сети '+Math.floor(s.uptime/3600)+' ч '+Math.floor(s.uptime/60)%60+' мин',s.profile,s.server,s.switching?'Переключение…':r.ready?'VPN работает':'VPN не готов','Авторезерв '+(s.auto?'вкл':'выкл')].filter(Boolean).join(' · ');
+   show(r);card.append(status,tools,box);
+   if(!ip){tools.append(shortcut('Серверы',1),shortcut('Устройства',5),shortcut('Диагностика',4));return}
+   const result=E('div');card.append(result);
+   let timer;
+   function render(d){
+    clearTimeout(timer);
+    const rows=d.rows||[],bad=rows.filter(v=>v[1]!=='ok');
+    result.replaceChildren();
+    if(d.mode){
+     result.append(E('p',{},(d.mode==='network'?'Сеть':'Быстрая')+' · '+(d.running?'Идёт проверка…':d.error?'Результат недействителен':d.time)+' · успешно '+(rows.length-bad.length)+' из '+rows.length));
+     for(const [name,state] of bad)result.append(E('div',{},name+' · '+(state==='fail'?'ошибка':'предупреждение')));
+    }
+    if(d.running)timer=setTimeout(async()=>{
+     if(!card.isConnected)return;
+     try{render((await requestFleet({op:'progress',ip})).diag)}
+     catch(e){result.textContent='Связь прервана. Откройте управление заново.'}
+    },5000);
+   }
+   tools.append(fleetButton('Управление',async()=>{
+    const s=await requestFleet({op:'detail',ip});show(s);render(s.diag);
+    box.replaceChildren(E('p',{},'Устройств в сети · '+s.online));
+    if(!s.control){box.append(E('p',{},'Для выбора сервера и просмотра устройств разрешите доступ во вкладке «Роутеры» на '+ip));return}
+    const clients=E('details',{},[E('summary',{},'Подключённые устройства · '+s.clients.length)]);
+    for(const c of s.clients)clients.append(E('p',{},(c.name||'Без имени')+' · '+c.ip));
+    box.append(clients);
+    if(!s.pool.length){box.append(E('p',{},'Обновите каталог подписок на получателе'));return}
+    const list=E('select',{style:'max-width:100%'});
+    s.pool.forEach(([p,n],i)=>{list.add(new Option(n+' · '+p,String(i),false,p===s.profile&&n===s.server))});
+    box.append(E('div',{style:group},[list,fleetButton('Переключить VPN',async()=>{
+     const [profile,server]=s.pool[list.selectedIndex];
+     if(!confirm('Включить VPN на '+ip+' через '+server+' · '+profile+'? Возможен краткий перерыв связи.'))return;
+     await requestFleet({op:'pick',ip,profile,server,route:s.route});
+     box.textContent='Запущена проверка сервера. Через минуту обновите сводку для подтверждения.';
+    })]));
+    if(s.total>s.pool.length)box.append(E('p',{},'Показано '+s.pool.length+' из '+s.total));
+   }));
+   for(const [mode,label] of [['quick','Быстрая проверка'],['network','Проверить сеть']])
+    tools.append(fleetButton(label,async()=>{
+     await requestFleet({op:'diagnose',ip,mode});render({mode,running:true});
+    }));
+  }
   const trafficFleet=n=>(n/1048576).toFixed(1)+' МиБ';
   async function loadFleet(){
    const a=await requestFleet({op:'list'});
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Входящее управление выключено');
+   access22.replaceChildren();
+   if(a.owner)access22.append(fleetButton(a.local.control?'Запретить выбор сервера и скрыть устройства':'Разрешить выбор сервера и просмотр устройств',async()=>{
+    if(!confirm((a.local.control?'Отозвать у ':'Предоставить ')+a.owner+' доступ к выбору VPN и списку устройств этого роутера?'))return;
+    await requestFleet({op:'control',allow:!a.local.control,owner:a.owner});await loadFleet()
+   }));
    fleetRows.replaceChildren();fleetTargets=[];
    let vpn=0,direct=0,count=0;
    for(const ip of ['',...a.nodes]){
@@ -16926,6 +17044,7 @@ return view.extend({
     count++;vpn+=r.usage.vpn;direct+=r.usage.direct;
     card.append(E('strong',{},(ip||'Этот роутер')+' · '+u.version),E('p',{},r.message),
      E('p',{},'VPN '+trafficFleet(r.usage.vpn)+' · напрямую '+trafficFleet(r.usage.direct)+' · доменов '+c.sites+' · подписок '+c.profiles+' · групп '+c.groups));
+    center22(card,ip,r);
     if(!ip)continue;
     const mark=E('input',{type:'checkbox'});
     fleetTargets.push({ip,u,mark});
@@ -16972,12 +17091,12 @@ return view.extend({
    }
    await loadFleet();fleetNote.textContent=fleetStop?'Очередь остановлена':'Очередь завершена';
   }
-  fleet.append(E('h3',{},'Роутеры · Tailscale'),fleetInfo,fleetTotal,fleetNote,E('div',{style:group},[
+  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),fleetInfo,access22,fleetTotal,fleetNote,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
    fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
-   E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Он сможет менять списки, добавлять подписки, устанавливать обновления и выполнять откат. Новый код отменяет прежний.'),
+   E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Он сможет запускать диагностику, менять списки, добавлять подписки, устанавливать обновления и выполнять откат. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
     if(!confirm('Разрешить управление с '+owner.value+'?'))return;
     secret.value=(await requestFleet({op:'grant',ip:owner.value.trim()})).code;secret.style.display='block';await loadFleet()
@@ -17057,7 +17176,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.1.1-r1'
+logstep 'Начало установки 2.2.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
