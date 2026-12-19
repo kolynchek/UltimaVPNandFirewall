@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=8bc94bfb5ed2b9b870487c7bb82729e990698cca241936f2499d81d0bf6c1c80
+sha=b0604e4d23d93d74e7fd2f23f5c147149c3f282411c54ef0c9f53fc136fa4047
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -146,7 +146,7 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:]==['opkg']
-version='2.2.0-r1'
+version='2.2.0-r2'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -190,7 +190,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.2.0-r1
+pkgver = 2.2.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -204,7 +204,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.2.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.2.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2481,7 +2481,7 @@ def overview():
     version=next((v.split('=',1)[1].strip("'\"") for v in release.read_text().splitlines() if v.startswith('DISTRIB_RELEASE=')),'') if release.exists() else ''
     return dict(center=22,control=bool(access.get('control')),model=Path('/tmp/sysinfo/model').read_text().strip() if Path('/tmp/sysinfo/model').exists() else '',
                 release=version,uptime=int(float(uptime.read_text().split()[0])) if uptime.exists() else 0,
-                profile=cfg.get('current',''),server=cfg.get('server',''),auto=cfg.get('auto',True),
+                profile=cfg.get('current',''),server=read(D/'status',{}).get('country') or cfg.get('server',''),auto=cfg.get('auto',True),
                 switching=bool(state.get('busy')),route=digest([cfg.get(k) for k in ('current','server','profiles','enabled')]))
 
 def targets():
@@ -4088,7 +4088,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.2.0-r1'
+VERSION='2.2.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4415,7 +4415,7 @@ def start(mode="quick",host=""):
     guard=lock()
     if not guard: return False
     with guard:
-        b.save('diag',{'running':True,'rows':{}})
+        b.save('diag',{'running':True,'mode':mode,'rows':{}})
         sp.Popen([sys.executable,'-B',__file__,mode,host],pass_fds=(guard.fileno(),),
                  start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
@@ -17176,7 +17176,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.2.0-r1'
+logstep 'Начало установки 2.2.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
