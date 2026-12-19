@@ -1,5 +1,15 @@
 # Kolynchek VPN для Beryl AX и Beryl 7
 
+## Вложенные подписки в 1.21.0
+
+В LuCI откройте «Серверы». Если ответ провайдера содержит заголовки sub-1 или sub-2, клиент загружает по одному дополнительному списку на каждый заголовок. В списке выбора такие серверы получают префикс группы. Отдельно отображаются название группы (если провайдер его передал), количество доступных серверов или причина отказа.
+
+Поддерживаются HTTPS-ссылки с тем же доменом и портом, что у исходной подписки, без перенаправлений и повторного обхода вложенных ссылок. Форматы совпадают с основной подпиской — поддерживаемые ссылки VLESS, Base64 и массив конфигураций Xray. Если провайдер требует шифрования, группа помечается как недоступная. Серверы из основного ответа остаются в списке.
+
+Интервал задаётся в «Подписках». При включённом VPN активный профиль загружается вместе с вложенными группами, а фоновая служба раз в минуту проверяет срок обновления остальных профилей. Для автоматического обновления установите интервал больше нуля. Кнопка «Обновить списки и подписку» обновляет активный профиль.
+
+В этой ветке установщики включают изменения 1.21.0. Обновления из LuCI по-прежнему проверяются по основной ветке.
+
 ## Версия 1.20.1 — автоматическое определение модели
 
 Один установщик для Mac и OpenWrt определяет роутер по `/tmp/sysinfo/board_name` и выводит модель перед установкой. Выбирать модель вручную или добавлять `--force` для перечисленных вариантов не нужно.
@@ -15,14 +25,14 @@
 
 ```sh
 f="$HOME/Downloads/Kolynchek-VPN.command"
-curl -fsSL --retry 2 https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/setup-mac.sh -o "$f" && sh "$f" 192.168.8.1 --check
+curl -fsSL --retry 2 https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/codex/nested-subscriptions/beryl-ax/setup-mac.sh -o "$f" && sh "$f" 192.168.8.1 --check
 ```
 
 Сверьте модель и версию в выводе. Если они совпадают с таблицей, переходите к [установке](#install). Проверка не гарантирует наличия всех пакетов в репозиториях конкретной сборки SNAPSHOT. Нужны совместимые модули ядра и apk. При наличии только opkg этот установщик не подходит.
 
 Каждый Beryl работает самостоятельно. Первый Beryl и mserv могут быть выключены. Введите ссылку своего провайдера на втором устройстве вручную. Проверьте у провайдера, разрешены ли два одновременных подключения.
 
-[Установщик для Mac](https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/setup-mac.sh) · [Установщик для OpenWrt 25](install-openwrt25.sh) · [Все прошивки GL-MT3000](FIRMWARE.md) · [SHA-256 прошивок](SHA256SUMS) · [Архив для OpenWrt 24](LEGACY.md)
+[Установщик для Mac](https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/codex/nested-subscriptions/beryl-ax/setup-mac.sh) · [Установщик для OpenWrt 25](install-openwrt25.sh) · [Все прошивки GL-MT3000](FIRMWARE.md) · [SHA-256 прошивок](SHA256SUMS) · [Архив для OpenWrt 24](LEGACY.md)
 
 **Если роутер уже на 4.11.2-op25 и интернет настроен**, переходите к [установке](#install). Установщик ставит VPN и LuCI. Он не прошивает роутер, не перезагружает его и не включает перенаправление трафика при первой установке. Повторный запуск перезапустит службу с сохранёнными настройками.
 
@@ -196,7 +206,7 @@ grep -F "  $FILE" Beryl-SHA256SUMS | shasum -a 256 -c -
 Подключите Mac к нужному роутеру. На роутере должны работать интернет и SSH. Запустите одну команду в Терминале. Она скачает один самодостаточный файл в «Загрузки», сделает его исполняемым и сразу запустит.
 
 ```sh
-f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/setup-mac.sh -o "$f" && chmod +x "$f" && "$f"
+f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/codex/nested-subscriptions/beryl-ax/setup-mac.sh -o "$f" && chmod +x "$f" && "$f"
 ```
 
 **Повторный запуск** — дважды щёлкните `Kolynchek-VPN.command`. В нём уже есть установщик для OpenWrt, исходники пакетов и проверка целостности. Чтобы получить новую версию с GitHub, повторите команду выше.
@@ -210,7 +220,7 @@ f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.gith
 Запуск с Mac одной командой, включая скачивание. Если адрес отличается, замените `192.168.8.1` в конце строки.
 
 ```sh
-f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/setup-mac.sh -o "$f" && chmod +x "$f" && "$f" 192.168.8.1 --force
+f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/codex/nested-subscriptions/beryl-ax/setup-mac.sh -o "$f" && chmod +x "$f" && "$f" 192.168.8.1 --force
 ```
 
 Флаг **`--force`** превращает проверки модели, версии OpenWrt и имени LAN в предупреждения. При другом имени LAN правила создаются для фактического интерфейса. Режим не прошивает устройство. На непроверенной модели возможна потеря доступа к сети, поэтому сохраните резервную копию настроек и обеспечьте доступ по кабелю.
@@ -226,7 +236,7 @@ f="$HOME/Downloads/Kolynchek-VPN.command"; curl -fsSL --retry 2 https://raw.gith
 
 ### Установка непосредственно на OpenWrt
 
-Скопируйте [install-openwrt25.sh](install-openwrt25.sh) в /tmp и выполните `sh /tmp/install-openwrt25.sh` от root. Поддерживаются `--check`, `--force` и `--build-only`. Для проверки целостности используйте `sha256sum /tmp/install-openwrt25.sh`. SHA-256 этой версии — `319581ce3375f4e0aed9d787b1761065e087f1d2d8a11261a914ca6b042fb537`. Старые install.sh и luci.sh предназначены для другой ветки.
+Скопируйте [install-openwrt25.sh](install-openwrt25.sh) в /tmp и выполните `sh /tmp/install-openwrt25.sh` от root. Поддерживаются `--check`, `--force` и `--build-only`. Для проверки целостности используйте `sha256sum /tmp/install-openwrt25.sh`. SHA-256 этой версии — `59c8b884926bab092e6170c2231c0049e46c5c820a1b01dcb45e73cfe9ed03d0`. Старые install.sh и luci.sh предназначены для другой ветки.
 
 ### Обновление из LuCI
 
