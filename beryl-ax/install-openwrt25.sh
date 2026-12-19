@@ -82,7 +82,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.18.2-r1
+pkgver = 1.18.3-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -96,7 +96,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.18.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.18.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1585,7 +1585,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.18.2-r1'
+VERSION='1.18.3-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1792,6 +1792,25 @@ def start(mode="quick",host=""):
                  start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
     return True
+
+def browser_result(run,name,confirmed):
+    if not run or name not in ('Видео YouTube','Wildberries','Авито'):return False
+    guard=lock()
+    if not guard:return False
+    with guard:
+        data=b.read('diag')
+        history=b.read('diag-history')
+        if (data.get('running') or data.get('error') or data.get('mode')!='full'
+            or data.get('run',data.get('time'))!=run or not history or history[0]!=data
+            or not b.setting('enabled') or data['server']!=b.setting('server')
+            or data['rows'].get(name,[None])[0]!='partial'):return False
+        # Keep the original automated evidence intact, including HTTP restrictions.
+        manual=data.setdefault('manual',{})
+        if confirmed:manual[name]=time.strftime('%d.%m %H:%M:%S')
+        else:manual.pop(name,None)
+        b.save('diag-history',[data]+history[1:])
+        b.save('diag',data)
+        return True
 
 def state():
     try: data=b.read('diag')
@@ -2100,7 +2119,7 @@ def safe(fn):
 
 def main(mode,host):
     enabled=Path('/etc/beryl/settings').exists() and b.setting('enabled')
-    data=dict(mode=mode,running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
+    data=dict(run=str(time.time_ns()),mode=mode,running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
     jobs=[]
     def add(group,name,fn,requires=False):
         jobs.append((group,name,fn if enabled or not requires else lambda:(None,'VPN выключен')))
@@ -2582,6 +2601,10 @@ try:
    import beryl_ts
    print(json.dumps(beryl_ts.manage(args['action'][3:],args.get('name',''))))
    sys.exit()
+  if args.get('action') in ('browser_ok','browser_undo'):
+   ok=beryl_diag.browser_result(args.get('country'),args.get('name'),args['action']=='browser_ok')
+   print(json.dumps({} if ok else {'error':'stale'}))
+   sys.exit()
   if args.get('action') in ('diagnose','diagnose_full','diagnose_site'):
    mode={'diagnose':'quick','diagnose_full':'full','diagnose_site':'site'}[args['action']]
    try: host=beryl_diag.hostname(args['name']) if mode=='site' else ''
@@ -2897,6 +2920,16 @@ return view.extend({
    if(n==='Пинг Quad9')return 'Проверьте качество связи с основным роутером.';
    return 'Сравните с другими проверками этого выхода и повторите тест.';
   }
+  async function browserResult(a,n,ok){
+   if(pending14)return;
+   pending14=true;
+   try{
+    const reply=await apply(n,ok?'browser_ok':'browser_undo',a.run||a.time,'','');
+    note14.textContent=reply.error?'Проверка или сервер изменились. Повторите диагностику.':'';
+    update(await state(),false);
+   }catch(e){note14.textContent='Не удалось сохранить результат.'}
+   finally{pending14=false}
+  }
   function showDiag(d){
    const key=JSON.stringify(d)+'/'+view14;
    if(snapshot14===key)return;
@@ -2904,24 +2937,29 @@ return view.extend({
    [quick14,full14,site14].forEach(el=>el.disabled=!!d.running);
    history14=d.history||[];
    const a=history14[view14-1]||d,rows=a.rows||{},plan=a.plan||[],items=Object.values(rows);
-   const count=items.filter(x=>x[0]===true).length,fail=items.filter(x=>x[0]===false).length;
-   const partial=items.filter(x=>x[0]==='partial').length;
+   const manual=a.manual||{},confirmed=Object.keys(rows).filter(n=>rows[n][0]==='partial'&&manual[n]).length;
+   const auto=items.filter(x=>x[0]===true).length,count=auto+confirmed,fail=items.filter(x=>x[0]===false).length;
+   const partial=items.filter(x=>x[0]==='partial').length-confirmed;
+   const score='Успешно '+count+'/'+plan.length+(confirmed?' (автоматически '+auto+', вручную '+confirmed+')':'');
    const modeName=x=>({quick:'Быстрая',full:'Полная',site:'Сайт'})[x.mode]||'';
    progress.textContent=a.error||(a.running?'Проверено '+items.length+' из '+(plan.length||'…'):!plan.length?'Выберите проверку':
-    [view14?'История':'',modeName(a),a.time,a.server,'Успешно '+count+'/'+plan.length,'Ошибок '+fail,partial?'Частично '+partial:'','Замечаний '+(items.length-count-fail-partial)].filter(Boolean).join(' · '));
+    [view14?'История':'',modeName(a),a.time,a.server,score,'Ошибок '+fail,partial?'Частично '+partial:'','Замечаний '+(items.length-count-fail-partial)].filter(Boolean).join(' · '));
    copy14.disabled=!plan.length||!!a.running;
-   const lines=['Kolynchek VPN · '+modeName(a)+' · '+(a.time||''),'Успешно '+count+'/'+plan.length+' · Ошибок '+fail+' · Частично '+partial+' · Замечаний '+(items.length-count-fail-partial)];
+   const lines=['Kolynchek VPN · '+modeName(a)+' · '+(a.time||''),score+' · Ошибок '+fail+' · Частично '+partial+' · Замечаний '+(items.length-count-fail-partial)];
    const content=[];
    for(const g of new Set(plan.map(x=>x[0]))){
     content.push(E('h4',{style:'margin:18px 0 4px;font-weight:600'},g));lines.push(g);
     for(const [section,n] of plan){
      if(section!==g)continue;
-     const r=rows[n],v=r?r[1]:'Ожидание…',mark=!r?'':r[0]==='partial'?'◐ Частично · ':r[0]===null?'⚠ ':r[0]?'✅ ':'❌ ';
+     const checked=rows[n]&&rows[n][0]==='partial'&&manual[n];
+     const r=rows[n],v=r?r[1]:'Ожидание…',mark=!r?'':checked?'✅ Вручную '+checked+' · Автотест частичный · ':r[0]==='partial'?'◐ Частично · ':r[0]===null?'⚠ ':r[0]?'✅ ':'❌ ';
      const link=r&&r[0]==='partial'?({'Видео YouTube':'https://www.youtube.com/watch?v=M7lc1UVf-VE',Wildberries:'https://www.wildberries.ru/','Авито':'https://www.avito.ru/'})[n]:null;
-     const hint=link?'Проверьте с устройства в Wi-Fi Beryl. При удалённом доступе через Tailscale маршрут может отличаться.':r&&r[0]!==true?advice14(n,v):'';
+     const action=link&&!view14&&!a.running&&!a.error&&a.mode==='full'?
+      btn14(checked?'Отменить подтверждение':n==='Видео YouTube'?'Видео воспроизводится':n==='Авито'?'Объявления загрузились':'Товары загрузились',()=>browserResult(a,n,!checked)):null;
+     const hint=checked?'':link?'Проверьте с устройства в Wi-Fi Beryl. При удалённом доступе через Tailscale маршрут может отличаться.':r&&r[0]!==true?advice14(n,v):'';
      lines.push(n+' '+mark+v.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[IP]')+' '+hint);
      content.push(E('div',{style:'display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid #8884'},[
-      E('strong',{},n),E('span',{},mark+v),...(hint?[E('small',{style:'width:100%'},[hint,...(link?[' ',E('a',{href:link,target:'_blank',rel:'noopener noreferrer'},n==='Видео YouTube'?'Открыть ролик':'Открыть главную')]:[])])]:[])]));
+      E('strong',{},n),E('span',{},mark+v),...(action?[action]:[]),...(hint?[E('small',{style:'width:100%'},[hint,...(link?[' ',E('a',{href:link,target:'_blank',rel:'noopener noreferrer'},n==='Видео YouTube'?'Открыть ролик':'Открыть главную')]:[])])]:[])]));
     }
    }
    plain14=lines.join('\n');report.replaceChildren(...content);
@@ -3222,7 +3260,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.18.2-r1'
+logstep 'Начало установки 1.18.3-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
