@@ -209,7 +209,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.3.0-r2'
+version='2.3.1-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -254,7 +254,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.3.0-r2
+pkgver = 2.3.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -268,7 +268,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.3.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.3.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2267,7 +2267,29 @@ def install():
         raise
     return 'DHCP LAN option 6 enabled'
 
-if __name__=='__main__':print(install())
+
+def ddr():
+    """RFC 9462 section 6.1. Do not advertise a forwarded resolver as local."""
+    key='dhcp.@dnsmasq[0].server'
+    value='/resolver.arpa/'
+    if get('dhcp.@dnsmasq[0]')!='dnsmasq' or get('dhcp.@dnsmasq[1]') or get('dhcp.@dnsmasq[0].port') not in ('','53') or get('passthrough.passthrough.enable')=='1':
+        return 'Custom DNS service, unchanged'
+    files=[Path('/etc/dnsmasq.conf'),*Path('/tmp/dnsmasq.d').glob('*.conf'),*Path('/etc/dnsmasq.d').glob('*.conf')]
+    if 'resolver.arpa' in run('uci','show','dhcp').lower() or any('resolver.arpa' in p.read_text(errors='replace').lower() for p in files if p.is_file()):
+        return 'Existing DDR config preserved'
+    if run('uci','changes','dhcp'):raise RuntimeError('Uncommitted DHCP edits')
+    run('uci','add_list',key+'='+value)
+    try:
+        run('/etc/init.d/dnsmasq','restart')
+        if value not in get(key).split():raise RuntimeError('Missing local DDR zone')
+        run('uci','commit','dhcp')
+    except Exception:
+        sp.run(['uci','-q','revert',key])
+        run('/etc/init.d/dnsmasq','restart')
+        raise
+    return 'Local resolver.arpa enabled'
+
+if __name__=='__main__':print(install(),ddr())
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_dns.py" <<'BERYL_FILE'
@@ -2555,6 +2577,17 @@ def audit(op,who):
     beryl_plus.log('Роутеры · '+who+' · '+op)
 
 def metrics():
+    # Keep counters in tmpfs. Coalesce dashboard polls from multiple controllers.
+    now=time.monotonic()
+    path=D/'fleet-metrics'
+    cached=read(path,{})
+    if 0<=now-cached.get('at',-60)<10:
+        return dict(cached['data'],alias=read(P/'fleet-name',''))
+    result=sample_metrics()
+    if 'cpu' in result:write(path,dict(at=now,data=result))
+    return result
+
+def sample_metrics():
     import os
     result=dict(alias=read(P/'fleet-name',''),ports={})
     if not Path('/proc/stat').exists():return result
@@ -2636,8 +2669,13 @@ def detail():
 
 def status(local=False):
     c=config()
-    days=dev.history().get('days',{})
-    usage={k:sum(sum(v.get(k,[])) for v in days.values()) for k in ('vpn','direct')}
+    cached=read(D/'fleet-usage',{})
+    now=time.monotonic()
+    if 0<=now-cached.get('at',-60)<30:usage=cached['usage']
+    else:
+        days=dev.history().get('days',{})
+        usage={k:sum(sum(v.get(k,[])) for v in days.values()) for k in ('vpn','direct')}
+        if D.exists():write(D/'fleet-usage',dict(at=now,usage=usage))
     cfg=read(P/'settings',{})
     st=read(D/'status',{})
     extra=metrics()
@@ -4241,7 +4279,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.3.0-r2'
+VERSION='2.3.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17472,7 +17510,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.3.0-r2'
+logstep 'Начало установки 2.3.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
