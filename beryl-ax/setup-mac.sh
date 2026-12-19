@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=0a21649ba6ee1797ca7f83374571cf1e34913b0c28ad1f72e9e83ef207f70016
+sha=b665d032be5cd8bb34764b8cc1ad0a50475bd7fcf93921794f3db0cd7293707a
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -144,7 +144,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.31.0-r1
+pkgver = 1.31.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -158,7 +158,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.31.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.31.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2442,6 +2442,24 @@ def internet():
         except (OSError,sp.TimeoutExpired):pass
     return False
 
+def reserve_pool(entries,current,cool):
+    import beryl_catalog as c,beryl_plus as plus
+    cfg=c.config()
+    profile=cfg['current']
+    rows=plus.read(b.D/'quality',[])
+    import beryl_link
+    ranks={(x['profile'],x['name']):x['score'] for x in beryl_link.ranking()}
+    pool=[]
+    def add(owner,items,skip=None):
+        opts=b.options([e['name'] for e in items])
+        order=sorted((n for n in opts if n!=skip),key=lambda n:(n in cool,plus.score(rows,owner,n)-3*ranks.get((owner,n),50)))
+        pool.extend((owner,n,items[opts[n]]['proxy']) for n in order)
+    add(profile,entries,current)
+    if plus.prefs()['cross']:
+        for owner,url in cfg['profiles'].items():
+            if owner!=profile:add(owner,c.read(url).get('entries',[]))
+    return pool
+
 def roundtrip(request):
     if request.get('gate'):
         return {'wan':internet()}
@@ -2476,21 +2494,8 @@ def roundtrip(request):
         entries=b.subscription(b.setting('url'))
         store(entries)
     current=b.resolve([e['name'] for e in entries],request['current'])
-    import beryl_catalog as c,beryl_plus as plus
-    cfg=c.config()
-    profile=cfg['current']
-    rows=plus.read(b.D/'quality',[])
-    import beryl_link
-    ranks={(x['profile'],x['name']):x['score'] for x in beryl_link.ranking()}
-    pool=[]
-    def add(owner,items,skip=None):
-        opts=b.options([e['name'] for e in items])
-        order=sorted((n for n in opts if n!=skip),key=lambda n:(n in request['cool'],plus.score(rows,owner,n)-3*ranks.get((owner,n),50)))
-        pool.extend((owner,n,items[opts[n]]['proxy']) for n in order)
-    add(profile,entries,current)
-    if plus.prefs()['cross']:
-        for owner,url in cfg['profiles'].items():
-            if owner!=profile:add(owner,c.read(url).get('entries',[]))
+    import beryl_plus as plus
+    pool=reserve_pool(entries,current,request['cool'])
     if not pool:return {'empty':True}
     # Keep one traversal stable even when failed probes change the score.
     start=request['offset']%len(pool)
@@ -3567,7 +3572,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.31.0-r1'
+VERSION='1.31.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4091,11 +4096,15 @@ def endpoint():
 def reserve():
     if not json.loads(Path('/etc/beryl/settings').read_text()).get('auto',True): return None,'Авторезерв выключен'
     entries=health.load()
-    idx=b.resolve([e['name'] for e in entries],b.setting('server'))
-    idx=b.options([e["name"] for e in entries])[idx]
-    choices=[(entries[i]['proxy'],n) for n,i in b.options([e['name'] for e in entries]).items() if i!=idx and entries[i]['proxy']]
-    if any(health.candidate(p,n) for p,n in choices[:2]): return True,'Запасной туннель прошёл два HTTPS-запроса'
-    return False,'Не найден доступный резерв среди первых двух кандидатов'
+    current=b.resolve([e['name'] for e in entries],b.setting('server'))
+    choices=[x for x in health.reserve_pool(entries,current,[]) if x[2]][:4]
+    for i,(owner,name,proxy) in enumerate(choices,1):
+        try:
+            if health.candidate(proxy,name,owner):
+                return True,'Запасной туннель прошёл два HTTPS-запроса · кандидат №'+str(i)
+        except Exception:continue
+    return False,'Не найден доступный резерв · проверено '+str(len(choices))
+
 
 def dnsroute():
     if not doh.CONF.exists():return False,'Защищённый DNS не запущен'
@@ -16409,7 +16418,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.31.0-r1'
+logstep 'Начало установки 1.31.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
