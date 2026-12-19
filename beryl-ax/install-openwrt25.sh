@@ -213,7 +213,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.11.0-r1'
+version='2.12.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +258,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.11.0-r1
+pkgver = 2.12.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +272,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.11.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.12.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2996,7 +2996,7 @@ def diagnostic():
     if d.get('mode') not in ('network','quick'):return {}
     # Do not forward public IPs, DNS answers, logs or custom diagnostic requests.
     rows=[[key,('ok' if v[0] is True else 'fail' if v[0] is False else 'warn')] for key,v in d.get('rows',{}).items()]
-    return dict(rows=rows,time=d.get('time',''),mode=d['mode'],running=bool(d.get('running')),error=bool(d.get('error')))
+    return dict(rows=rows,run=d.get('run',''),time=d.get('time',''),mode=d['mode'],running=bool(d.get('running')),error=bool(d.get('error')))
 
 def detail():
     data=overview()
@@ -3023,6 +3023,9 @@ def status(local=False):
     cfg=read(P/'settings',{})
     st=read(D/'status',{})
     extra=metrics()
+    probe=read(D/'tg-probe',[])
+    if len(probe)==3 and 0<=now-probe[0]<90:
+        extra['probe212']=probe[1:]
     if (local or 'addresses' in rights(read(ACCESS,{}))) and Path('/etc/openwrt_release').exists():
         import beryl_ip
         extra.update(enabled=bool(cfg.get('enabled')),message=st.get('message',''))
@@ -3084,7 +3087,11 @@ def execute(x,commit,pick=None,patch=None):
     if op=='diagnose':
         import beryl_diag
         if x['mode'] not in ('quick','network'):raise ValueError()
-        if overview()['switching'] or not beryl_diag.start(x['mode']):return dict(problem='Узел занят. Проверьте сводку.')
+        options={}
+        if 'run' in x:
+            if x['mode']!='network' or not re.fullmatch('[a-f0-9]{32}',x['run']):raise ValueError()
+            options['run']=x['run']
+        if overview()['switching'] or not beryl_diag.start(x['mode'],**options):return dict(problem='Узел занят. Проверьте сводку.')
         return dict(ok=True)
     if op=='pick':
         state=overview()
@@ -3099,7 +3106,8 @@ def execute(x,commit,pick=None,patch=None):
             s=upd.status()
             target=s['latest' if op=='install' else 'previous']
             if not target or target!=x['target'] or s['version']!=x['version']:raise ValueError()
-        upd.start(op)
+            upd.start(op,version=x['version'],target=target)
+        else:upd.start(op)
         return dict(ok=True)
     if op!='sync':raise ValueError()
     c=config()
@@ -3214,6 +3222,9 @@ def action(x):
     op=x['op']
     nodes=read(NODES,{})
     import beryl_sync,beryl_exit
+    if op=='rollout212':
+        import beryl_rollout
+        return beryl_rollout.action(x)
     if op=='roles29':
         import beryl_roles
         return beryl_roles.action(x)
@@ -4486,6 +4497,228 @@ def limited(m,x):
     return dict(problem='Нет разрешения для этой роли')
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_rollout.py" <<'BERYL_FILE'
+"""One local, non-resumable rollout. Only existing pinned fleet links are used."""
+import fcntl, math, secrets, subprocess, sys, time
+from contextlib import contextmanager
+import beryl_fleet as f
+
+OBSERVE=900
+
+class Stop(Exception):pass
+class Failed(Stop):pass
+class NotReady(Failed):pass
+
+def initial(ips):
+    return dict(busy=bool(ips),ips=ips,passed=[],ip='',version='',remaining=0,
+                phase='check' if ips else 'idle',message='Подготовка' if ips else 'Очередь пуста')
+
+def state():
+    return f.read(f.D/'rollout212',initial([]))
+
+def save(s,**changes):
+    s.update(changes)
+    f.write(f.D/'rollout212',s)
+    return s
+
+@contextmanager
+def lock():
+    # Keep start/cancel atomic. A separate lock survives rpcd via pass_fds.
+    with (f.D/'rollout212.control').open('a') as gate,(f.D/'rollout212.lock').open('a') as job:
+        fcntl.flock(gate,fcntl.LOCK_EX)
+        try:fcntl.flock(job,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:yield None
+        else:yield job
+
+def action(x):
+    kind=x['kind']
+    with lock() as job:
+        s=state()
+        cancel=f.D/'rollout212.cancel'
+        if job and s.get('busy'):
+            save(s,busy=False,phase='stopped',remaining=0,message='Обработчик прерван. Проверьте узел вручную.')
+        if kind=='status':return s
+        if kind=='cancel':
+            if not job and s['busy']:
+                cancel.touch()
+                return dict(s,message='Остановка после текущего запроса…')
+            return s
+        if kind!='start':raise ValueError()
+        if not job:return dict(problem='Обновление уже выполняется')
+        ips=x.get('ips')
+        if not isinstance(ips,list) or not 1<=len(ips)<=12 or not all(isinstance(a,str) for a in ips):
+            return dict(problem='Выберите тестовый роутер')
+        nodes=f.read(f.NODES,{})
+        if len(set(ips))!=len(ips) or any(a not in nodes or f.ip(a)!=a for a in ips):
+            return dict(problem='Проверьте список роутеров')
+        cancel.unlink(missing_ok=True)
+        s=save(initial(ips))
+        try:
+            subprocess.Popen([sys.executable,'-B',__file__,f.digest([nodes[a] for a in ips])],
+                pass_fds=(job.fileno(),),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,start_new_session=True)
+        except OSError:
+            return save(s,busy=False,phase='stopped',message='Не удалось запустить обновление')
+        return s
+
+def active():
+    if (f.D/'rollout212.cancel').exists():
+        raise Stop('Отменено. Проверьте результат уже отправленных команд.')
+
+def pause(seconds):
+    until=time.monotonic()+seconds
+    while True:
+        active()
+        left=until-time.monotonic()
+        if left<=0:return
+        time.sleep(min(left,2))
+
+class Peer:
+    def __init__(self,node,s):
+        self.node=node
+        self.s=s
+
+    def request(self,op,**args):
+        active()
+        if f.read(f.NODES,{}).get(self.node[0])!=self.node:
+            raise Stop('Параметры подключения изменились')
+        result=f.call(self.node,dict(op=op,**args))
+        if not isinstance(result,dict) or 'problem' in result:
+            raise Stop('Запрос отклонён. Проверьте состояние и права доступа.')
+        if op not in ('status','progress') and result.get('ok') is not True:
+            raise Stop('Команда не подтверждена. Проверьте узел вручную.')
+        return result
+
+    def status(self,waiting=False):
+        r=self.request('status')
+        if not {'diagnose','update'}<=set(r.get('rights',[])):
+            raise Stop('Нужны права на диагностику и обновление')
+        if waiting and r['update']['busy'] is True:return r
+        if r.get('switching') is not False or r.get('enabled') is not True:
+            raise Stop('VPN выключен или меняется сервер')
+        return r
+
+    def wait(self,seconds):
+        # Acknowledged installation restarts the peer panel. Only repeat reads.
+        until=time.monotonic()+seconds
+        while time.monotonic()<until:
+            pause(3)
+            try:r=self.status(waiting=True)
+            except (OSError,EOFError):
+                if seconds>60:continue
+                raise
+            if r['update']['busy'] is False:return r
+        raise Stop('Нет подтверждения результата. Проверьте узел вручную.')
+
+    def health(self,version):
+        r=self.status()
+        if r['update']['version']!=version or r['update']['busy'] is not False:
+            raise Stop('Версия изменилась или идёт другое обновление')
+        if r['ready'] is False:raise NotReady('VPN не готов')
+        if r['ready'] is not True:raise Stop('Неизвестное состояние VPN')
+        return r
+
+    def diagnose(self):
+        save(self.s,phase='diagnose',message='Проверяем сеть · 43 проверки')
+        before=self.request('progress').get('diag',{})
+        if before.get('running'):raise Stop('Узел уже выполняет диагностику')
+        token=secrets.token_hex(16)
+        self.request('diagnose',mode='network',run=token)
+        until=time.monotonic()+300
+        while time.monotonic()<until:
+            pause(3)
+            d=self.request('progress')['diag']
+            if d.get('mode')!='network' or d.get('run')!=token or token==before.get('run'):
+                raise Stop('Нет подтверждения новой сетевой диагностики')
+            if d.get('running') is True:continue
+            if d.get('running') is not False or d.get('error') is not False or not d.get('time'):
+                raise Stop('Диагностика прервана')
+            rows=d.get('rows')
+            if (not isinstance(rows,list) or len(rows)!=43 or
+                not all(isinstance(row,list) and len(row)==2 and isinstance(row[0],str)
+                        and row[0] and row[1] in ('ok','warn','fail') for row in rows)
+                or len({row[0] for row in rows})!=43):
+                raise Stop('Получен неполный результат диагностики')
+            if any(row[1]!='ok' for row in rows):raise Failed('Не все 43 проверки прошли')
+            return
+        raise Stop('Истекло время диагностики')
+
+    def observe(self,target):
+        until=time.monotonic()+OBSERVE
+        while True:
+            left=until-time.monotonic()
+            if left<=0:return
+            save(self.s,phase='observe',remaining=math.ceil(left),message='Наблюдаем за тестовым роутером')
+            pause(min(left,15))
+            r=self.health(target)
+            if time.monotonic()-(until-left)>45:
+                raise Stop('Пропущен интервал наблюдения')
+            probe=r.get('probe212')
+            if probe in ([True,False],[False,False],[False,True]):
+                raise Stop('Нестабильное соединение с интернетом или VPN')
+            if probe!=[True,True] and time.monotonic()>=until-OBSERVE+90:
+                raise Stop('Нет свежих замеров интернета и VPN')
+
+    def update(self,first):
+        s=self.s
+        save(s,phase='check',ip=self.node[0],remaining=0,message='Проверяем версию и доступ')
+        r=self.status()
+        old=r['update']['version']
+        self.health(old)
+        self.request('check')
+        r=self.wait(60)
+        u=r['update']
+        target=u['latest']
+        if (u['version']!=old or r['ready'] is not True or
+            u.get('message') not in ('Обновление доступно','Установлена актуальная версия') or
+            f.upd.version(target)<max(f.upd.version(old),f.upd.version('2.12.0-r1')) or
+            u['newer'] is not (target!=old) or (s['version'] and s['version']!=target)):
+            raise Stop('Проверка релиза не пройдена или версия изменилась')
+        save(s,version=target)
+        changed=old!=target
+        if changed:
+            save(s,phase='install',message='Установка проверенной версии')
+            self.request('install',version=old,target=target)
+            r=self.wait(240)
+            if r['update']['version']!=target or r['update']['previous']!=old:
+                raise Stop('Установка или резервная версия не подтверждена')
+        try:
+            self.health(target)
+            self.diagnose()
+            self.health(target)
+            if first:self.observe(target)
+        except Failed as reason:
+            if not changed:raise
+            save(s,phase='rollback',remaining=0,message='Сбой. Проверяем возможность отката')
+            r=self.status()
+            u=r['update']
+            if (u['busy'] is not False or u['version']!=target or u['previous']!=old or
+                (isinstance(reason,NotReady) and r.get('ready') is not False)):
+                raise Stop('Состояние изменилось. Автооткат остановлен.')
+            self.request('rollback',version=target,target=old)
+            r=self.wait(240)
+            if r['update']['version']!=old or r.get('ready') is not True:
+                raise Stop('Откат не подтверждён. Проверьте роутер вручную.')
+            raise Stop(str(reason)+'. Выполнен откат на '+old)
+
+def run(ips,pin=None):
+    s=initial(ips)
+    try:
+        nodes=f.read(f.NODES,{})
+        if pin and pin!=f.digest([nodes[a] for a in ips]):raise Stop('Список роутеров изменился')
+        for index,addr in enumerate(ips):
+            Peer(nodes[addr],s).update(index==0)
+            active()
+            save(s,passed=s['passed']+[addr],remaining=0)
+        return save(s,busy=False,phase='done',message='Все выбранные роутеры проверены')
+    except Stop as exc:message=str(exc)
+    except Exception:message='Связь или результат не подтверждены. Проверьте узел вручную.'
+    return save(s,busy=False,phase='stopped',message=message,remaining=0)
+
+if __name__=='__main__':
+    run(state()['ips'],sys.argv[1])
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_safety.py" <<'BERYL_FILE'
 """Bounded recovery, verified tunnel cache and independent post-start checks."""
 import gzip,json,subprocess as sp,sys,time
@@ -5541,7 +5774,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.11.0-r1'
+VERSION='2.12.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -5620,11 +5853,15 @@ def note(text):
     beryl_plus.log('Обновление · '+text)
     write(RAM/'status',json.dumps(dict(message=text)).encode())
 
-def start(action):
+def start(action,version=None,target=None):
     if action not in ('check','install','rollback','daily'): raise ValueError()
     f=lock()
     if not f: raise RuntimeError()
     with f:
+        if version is not None or target is not None:
+            if action not in ('install','rollback') or version!=VERSION or not target:raise ValueError()
+            path=RAM/'release' if action=='install' else ROOT/'previous'
+            if read(path).get('version')!=target:raise ValueError()
         note('Проверяем GitHub…' if action=='check' else 'Подготовка установки…')
         sp.Popen([sys.executable,'-B',__file__,action],pass_fds=(f.fileno(),),
             stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True)
@@ -6006,12 +6243,14 @@ def lock():
     except BlockingIOError:
         f.close()
 
-def start(mode="quick",host=""):
+def start(mode="quick",host="",run=""):
+    if run and (mode!="network" or not re.fullmatch("[0-9a-f]{32}",run)):raise ValueError()
+    run=run or str(time.time_ns())
     guard=lock()
     if not guard: return False
     with guard:
-        b.save('diag',{'running':True,'mode':mode,'rows':{}})
-        sp.Popen([sys.executable,'-B',__file__,mode,host],pass_fds=(guard.fileno(),),
+        b.save('diag',{'running':True,'mode':mode,'rows':{},'run':run})
+        sp.Popen([sys.executable,'-B',__file__,mode,host,run],pass_fds=(guard.fileno(),),
                  start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
     return True
@@ -6450,9 +6689,9 @@ def safe(fn):
         return False,{6:'Ошибка DNS',28:'Тайм-аут',60:'Ошибка сертификата'}.get(e.returncode,'Нет ответа · код '+str(e.returncode))
     except Exception: return False,'Проверка недоступна'
 
-def main(mode,host):
+def main(mode,host,run=""):
     enabled=Path('/etc/beryl/settings').exists() and b.setting('enabled')
-    data=dict(run=str(time.time_ns()),mode=mode,running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
+    data=dict(run=run or str(time.time_ns()),mode=mode,running=True,rows={},server=b.setting('server') if enabled else 'VPN выключен')
     jobs=[]
     def add(group,name,fn,requires=False):
         jobs.append((group,name,fn if enabled or not requires else lambda:(None,'VPN выключен')))
@@ -18656,7 +18895,7 @@ return view.extend({
   const fleet=E('div'), fleetRows=E('div'), fleetNote=E('p',{'aria-live':'polite'}), fleetTotal=E('h4'),
    owner=E('input',{placeholder:'100.x.x.x'}), pair=E('input',{type:'password',autocomplete:'off',placeholder:'Код с другого роутера'}),
    secret=E('textarea',{readonly:'readonly',style:'display:none;width:100%'}), fleetInfo=E('p');
-  let fleetBusy=false, fleetStop=false, fleetTargets=[];
+  let fleetBusy=false, fleetTargets=[];
   const requestFleet=async x=>{
    const r=await api23('fleet',x);
    if(r.problem)throw new Error(r.problem);
@@ -19151,7 +19390,7 @@ return view.extend({
    const a=await requestFleet({op:'list'});
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Основной контроллер не назначен');
    permissions23(a);peers28(a.nodes);
-   fleetRows.replaceChildren();fleetTargets=[];
+   fleetRows.replaceChildren();
    const rows=[];
    for(const ip of ['',...a.nodes]){
     const card=E('div',{style:'padding:12px;border:1px solid #8885;border-radius:8px;margin-bottom:10px'});
@@ -19183,10 +19422,6 @@ return view.extend({
       })]));
     }
     if(!ip)continue;
-    const mark=E('input',{type:'checkbox'});
-    if(r.rights&&!r.rights.includes('update'))mark.disabled=true;
-    else fleetTargets.push({ip,u,mark});
-    card.append(E('label',{},[mark,' В очередь обновления · '+(u.busy?'занят':u.latest||'версия не проверена')]));
     if(r.sync24)sync24(card,ip,r,a);
     else if(!r.rights||r.rights.includes('sync'))for(const [kind,title] of [['sites','Заменить личный список'],['profiles','Добавить подписки'],['groups','Заменить группы сайтов']]){
      buttons.append(fleetButton(title,async()=>{
@@ -19195,44 +19430,80 @@ return view.extend({
       fleetNote.textContent='Сохранено. Для применения маршрутов перезапустите VPN на получателе.';
      }));
     }
-    if(u.previous&&!mark.disabled)buttons.append(fleetButton('Откат до '+u.previous,async()=>{
+    if(u.previous&&(!r.rights||r.rights.includes('update')))buttons.append(fleetButton('Откат до '+u.previous,async()=>{
      if(!confirm('Откатить '+ip+' до '+u.previous+'? В версиях до 2.0 удалённая панель недоступна.'))return;
      await requestFleet({op:'rollback',ip,target:u.previous,version:u.version});fleetNote.textContent='Откат запрошен. Проверьте версию в LuCI получателя.';
     }));
     card.append(buttons);
    }
    total23(rows);boardRender23(rows);schedule23();
+   targets212(rows);
+  }
+  const first212=E('select',{'aria-label':'Тестовый роутер'}),choices212=E('div',{style:group}),
+   result212=E('p',{'aria-live':'polite'}),warning212=E('small',{'aria-live':'polite'}),
+   start212=fleetButton('Начать обновление',rollout),
+   stop212=fleetButton('Остановить очередь',async()=>{
+    if(confirm('Остановить очередь? Уже отправленные команды выполнятся.'))await poll212('cancel');
+   });
+  first212.disabled=start212.disabled=stop212.disabled=true;
+  let epoch212=0,timer212,locked212=true;
+  const panel212=E('details',{style:'margin:12px 0'},[
+   E('summary',{style:'cursor:pointer'},'Поэтапное обновление роутеров'),
+   E('p',{},'Отметьте получателей с правами на обновление и диагностику. Сначала обновится тестовый роутер. Для продолжения нужны 43 успешные проверки в режиме «Сеть» и 15 минут стабильной работы.'),
+   choices212,E('div',{style:group},[E('label',{},['Тестовый роутер ',first212]),start212,stop212,fleetButton('Проверить очередь',()=>poll212('status'))]),
+   result212,warning212,E('small',{},'При подтверждённом сбое VPN или провале диагностики после установки контроллер попробует вернуть исходную версию. При потере связи или отмене очередь остановится. Уже отправленные команды выполнятся.')
+  ]);
+  function select212(){
+   const selected=first212.value,marked=fleetTargets.filter(x=>x.mark.checked);
+   first212.replaceChildren();
+   for(const {ip,name} of marked)first212.add(new Option(name,ip));
+   if(marked.some(x=>x.ip===selected))first212.value=selected;
+   first212.disabled=locked212||!marked.length;
+   start212.disabled=first212.disabled;
+   for(const {mark} of fleetTargets)mark.disabled=locked212;
+  }
+  function targets212(rows){
+   choices212.replaceChildren();fleetTargets=[];
+   for(const [ip,r] of rows){
+    if(!ip||!r||r.restricted||!r.rights?.includes('update')||!r.rights.includes('diagnose'))continue;
+    const mark=E('input',{type:'checkbox',change:select212}),name=r.alias?r.alias+' · '+ip:ip;
+    fleetTargets.push({ip,mark,name});
+    choices212.append(E('label',{},[mark,' '+name+(r.update?.busy?' · занят':'')]));
+   }
+   if(!fleetTargets.length)choices212.textContent='Нет доступных получателей с обоими разрешениями.';
+   select212();
+  }
+  async function poll212(kind,ips){
+   const id=++epoch212;
+   clearTimeout(timer212);
+   try{
+    const r=await requestFleet({op:'rollout212',kind,...(ips?{ips}:{})});
+    if(id!==epoch212)return;
+    const phases={idle:'Очередь пуста',check:'Проверка обновления',install:'Установка',diagnose:'Диагностика · 43 проверки',observe:'Наблюдение',rollback:'Откат',done:'Завершено',stopped:'Остановлено'};
+    if(!Object.hasOwnProperty.call(phases,r.phase))throw Error('Неизвестный ответ контроллера');
+    locked212=!!r.busy;stop212.disabled=!locked212;
+    const left=Math.max(0,Math.ceil(Number(r.remaining)||0));
+    result212.textContent=[phases[r.phase],r.ip,r.version,r.phase==='observe'?'осталось '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'):'',
+     r.message,r.ips?.length?'Очередь — '+r.ips.join(' → '):'',r.passed?.length?'Успешно — '+r.passed.join(', '):''].filter(Boolean).join(' · ');
+    warning212.textContent='';select212();
+    if(locked212||r.phase==='stopped')panel212.open=true;
+   }catch(e){
+    if(id!==epoch212)return;
+    locked212=true;select212();
+    warning212.textContent=(e.message||'Нет ответа контроллера')+'. Уточняю состояние очереди. ';
+    if(kind!=='status')fleetNote.textContent=warning212.textContent;
+   }
+   if(active23&&locked212)timer212=setTimeout(()=>panel212.isConnected!==false&&poll212('status'),5000);
   }
   async function rollout(){
-   const list=fleetTargets.filter(x=>x.mark.checked);
-   if(!list.length)throw Error('Отметьте роутеры для обновления.');
-   if(!confirm('Проверить и по очереди установить подписанные обновления на '+list.map(x=>x.ip).join(', ')+'? Возможен перерыв связи.'))return;
-   fleetStop=false;
-   for(const {ip} of list){
-    if(fleetStop)break;
-    for(const op of ['check','install']){
-     const before=await requestFleet({op:'status',ip}),u=before.update;
-     if(op==='install'&&(!u.newer||fleetStop))break;
-     fleetNote.textContent=ip+(op==='check'?' · проверка GitHub':' · установка '+u.latest);
-     await requestFleet({op,ip,version:u.version,target:u.latest});
-     let done=false;
-     for(let i=0;i<60;i++){
-      await new Promise(resolve=>setTimeout(resolve,3000));
-      let s;try{s=await requestFleet({op:'status',ip})}catch(e){continue}
-      const v=s.update;if(v.busy)continue;
-      if(op==='check'){
-       if(!['Обновление доступно','Установлена актуальная версия'].includes(v.message))break;
-      }else if(v.version!==u.latest||s.enabled!==before.enabled||s.enabled&&!s.ready)continue;
-      done=true;break;
-     }
-     if(!done)throw Error('Очередь остановлена. Проверьте '+ip);
-    }
-   }
-   await loadFleet();fleetNote.textContent=fleetStop?'Очередь остановлена':'Очередь завершена';
+   const ip=first212.value,list=fleetTargets.filter(x=>x.mark.checked).map(x=>x.ip);
+   if(locked212||!list.includes(ip))throw Error('Выберите тестовый роутер среди получателей.');
+   const ips=[ip,...list.filter(v=>v!==ip)];
+   if(!confirm('Установить подписанные обновления в порядке '+ips.join(' → ')+'? На каждом роутере возможен перерыв связи.'))return;
+   await poll212('start',ips);
   }
   fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
-   fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
-   E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
+   fleetButton('Обновить сводку',loadFleet)]),panel212,
    history211,map210,rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
    E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
@@ -19260,6 +19531,8 @@ return view.extend({
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
    active23=pages[index][0]==='Роутеры';if(!active23){history211.open=false;map210.open=false;reset211();reset210();sources210=[];clear29();pass28.value="";++serial23;clearTimeout(timer23)}
+   clearTimeout(timer212);++epoch212;
+   if(active23)poll212('status');
    if(active23&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
    else{secret.value='';secret.style.display='none'}
    tsActive=pages[index][0]==='Tailscale';
@@ -19316,7 +19589,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.11.0-r1'
+logstep 'Начало установки 2.12.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
