@@ -213,7 +213,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.9.0-r1'
+version='2.10.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +258,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.9.0-r1
+pkgver = 2.10.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +272,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.9.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.10.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2909,7 +2909,7 @@ def config():
 
 RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule','exit','quality','vault')
 REQUIRED={key:'vault' for key in ('vaultList','vaultGet','vaultPut','vaultCommit')}
-REQUIRED.update({'quality26':'quality','preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'})
+REQUIRED.update({'map210':'clients','quality26':'quality','preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'})
 
 def rights(a):
     if not a:return []
@@ -3066,6 +3066,9 @@ def execute(x,commit,pick=None,patch=None):
     if REQUIRED.get(op)=='vault':
         import beryl_vault
         return beryl_vault.receive(x,digest(read(ACCESS,{})['hash']))
+    if op=='map210':
+        import beryl_map
+        return beryl_map.report()
     if op=='quality26':return quality26(x['days'])
     if op=='status':return status()
     if op in ('restart','reboot'):return power(op,x['route'])
@@ -3222,6 +3225,9 @@ def action(x):
         if not re.fullmatch(r'[\w .()+-]{0,32}',value) or re.search(r'[a-zA-Z0-9_-]{28,}',value):raise ValueError()
         write(P/'quality-provider',value)
         return dict(ok=True)
+    if op=='map210' and not x.get('ip'):
+        import beryl_map
+        return beryl_map.report()
     if op=='quality26' and not x.get('ip'):return quality26(x['days'])
     if op=='reserve25':return beryl_exit.configure(x,nodes)
     if op in ('preview24','apply24','undo24','stop24','dns24'):
@@ -3276,7 +3282,7 @@ def action(x):
         nodes.pop(x['ip'],None)
         write(NODES,nodes)
     elif op!='list':
-        if op not in ('quality26','status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
+        if op not in ('map210','quality26','status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
         if op=='sync':x['value']=config()[x['kind']]
         return call(nodes[x['ip']],x)
     try:addr=own()
@@ -3930,6 +3936,58 @@ def urls(ip,configured):
 if __name__=='__main__':
     found=list(urls(sys.argv[1],sys.argv[2:]))
     print('\n'.join(found) if found else 'Не удалось подтвердить адрес LuCI. Откройте расширенные настройки в панели GL.iNet.')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_map.py" <<'BERYL_FILE'
+"""Read-only LAN map. The controller groups each snapshot by its authenticated peer."""
+from pathlib import Path
+import re
+import beryl_devices as dev
+
+SYS=Path('/sys/class/net')
+LIMIT=256
+
+def links():
+    """Map learned bridge MACs to the local ingress medium, excluding local entries."""
+    bridge=SYS/dev.LAN
+    ports={}
+    found={}
+    try:
+        for interface in (bridge/'brif').iterdir():
+            try:
+                number=int((interface/'port_no').read_text().strip(),0)
+                name=interface.name
+                if (SYS/name/'phy80211').exists() or (SYS/name/'wireless').exists() or re.fullmatch(r'(?:wlan|ra|rax|phy)\d[\w.-]*',name):
+                    ports[number]='wifi'
+                elif re.fullmatch(r'(?:lan|eth)\d+(?:\.\d+)?',name):
+                    ports[number]='ethernet'
+            except (OSError,ValueError):continue
+        # Linux bridge __fdb_entry is 16 bytes, low port byte at 6, high at 12.
+        with (bridge/'brforward').open('rb') as stream:
+            raw=stream.read(16*4096)
+        for i in range(0,len(raw)-15,16):
+            if raw[i+7]:continue
+            kind=ports.get(raw[i+6]+(raw[i+12]<<8))
+            if kind:
+                mac=raw[i:i+6].hex(':')
+                found[mac]=kind if found.get(mac,kind)==kind else 'unknown'
+    except OSError:pass
+    return found
+
+def report():
+    devices=dev.discover()
+    policies=dev.config()
+    ports=links()
+    rows=[]
+    for mac,item in sorted(devices.items(),key=lambda entry:(not entry[1].get('online'),entry[0]))[:LIMIT]:
+        mode=policies.get(mac,'list')
+        route='pin' if mode.startswith('pin:') else mode if mode in ('proxy','direct','list') else 'list'
+        online=bool(item.get('online'))
+        rows.append(dict(mac=mac,ip=item.get('ip','')[:15],name=re.sub('[^a-zA-Z0-9_.-]','',item.get('name',''))[:63],
+                         online=online,link=ports.get(mac,'unknown') if online else 'unknown',route=route))
+    enabled=bool(dev.read(dev.P/'settings',{}).get('enabled'))
+    ready=bool(enabled and dev.read(dev.D/'status',{}).get('ready') and (dev.D/'armed').exists() and (dev.D/'active.json').exists())
+    return dict(rows=rows,enabled=enabled,ready=ready,truncated=len(devices)>LIMIT)
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_metrics.py" <<'BERYL_FILE'
@@ -5319,7 +5377,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.9.0-r1'
+VERSION='2.10.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -18669,7 +18727,7 @@ return view.extend({
      const expiry=m.expired?'Доступ истёк':m.expires?'До '+stamp29(m.expires):'Без срока';
      users29.append(E('div',{style:group},[E('strong',{},m.name+' · '+m.id.slice(0,6)),E('span',{},[m.ip,roleLabels29[m.role],expiry].join(' · ')),btn23('Отозвать доступ',()=>roles29('revoke',m))]));
     }
-    const actions={rights:'Права',control:'Управление',detail:'Подробности',exit25:'Резервный выход',vaultList:'Список копий',vaultCommit:'Сохранение копии',quality26:'Качество серверов',preview24:'Предпросмотр',apply24:'Применение настроек',auto24:'Автосинхронизация',undo24:'Отмена синхронизации',pick:'Выбор сервера',sync:'Синхронизация',check:'Проверка обновлений',install:'Установка обновления',rollback:'Откат',reboot:'Перезагрузка',other:'Другой запрос',grant:'Выдача доступа',revoke:'Отзыв доступа',status:'Сводка',progress:'Результаты диагностики',diagnose:'Запуск диагностики',restart:'Перезапуск VPN'};
+    const actions={map210:'Карта устройств',rights:'Права',control:'Управление',detail:'Подробности',exit25:'Резервный выход',vaultList:'Список копий',vaultCommit:'Сохранение копии',quality26:'Качество серверов',preview24:'Предпросмотр',apply24:'Применение настроек',auto24:'Автосинхронизация',undo24:'Отмена синхронизации',pick:'Выбор сервера',sync:'Синхронизация',check:'Проверка обновлений',install:'Установка обновления',rollback:'Откат',reboot:'Перезагрузка',other:'Другой запрос',grant:'Выдача доступа',revoke:'Отзыв доступа',status:'Сводка',progress:'Результаты диагностики',diagnose:'Запуск диагностики',restart:'Перезапуск VPN'};
     for(const e of r.audit)logs29.append(E('p',{},[stamp29(e.time),e.name+(e.id&&e.id!=='primary'?' · '+e.id.slice(0,6):''),actions[e.action]||'Другой запрос',e.result].join(' · ')));
     if(!r.audit.length)logs29.append(E('p',{},'Событий пока нет.'));
     message29.textContent=kind==='grant'?'Доступ выдан.':kind==='revoke'?'Доступ отозван.':'Данные обновлены.';
@@ -18688,7 +18746,71 @@ return view.extend({
    message29,codeBox29,users29,btn23('Обновить пользователей и журнал',()=>roles29('list')),
    E('h4',{},'Журнал доступа'),E('small',{},'До 100 событий в памяти роутера. Повторы запросов сводки и результатов объединяются за 5 минут.'),logs29]);
   rolesPanel29.ontoggle=()=>{if(rolesPanel29.open)roles29('list');else clear29()};
+  const links210={wifi:'Wi-Fi',ethernet:'Ethernet',unknown:'Не определено'},
+   routes210={proxy:'Через VPN',direct:'Напрямую',list:'По спискам',pin:'Закреплённый сервер'};
+  const filter210=(name,labels)=>E('select',{'aria-label':name},[E('option',{value:''},name),...Object.entries(labels).map(([k,v])=>E('option',{value:k},v))]);
+  const query210=E('input',{type:'search',placeholder:'Имя, IP или MAC','aria-label':'Поиск устройства'}),
+   peer210=filter210('Все роутеры',{}),link210=filter210('Все подключения',links210),route210=filter210('Все правила',routes210),
+   state210=filter210('Все устройства',{on:'В сети',off:'Не в сети'}),
+   summary210=E('p',{'aria-live':'polite'}),notes210=E('div'),view210=E('div',{style:'overflow-x:auto'});
+  let data210=[],epoch210=0,sources210=[];
+  function render210(){
+   const q=query210.value.trim().toLowerCase();
+   const matches=data210.filter(({ip,row})=>
+    (!peer210.value||peer210.value===(ip||'local'))&&(!link210.value||link210.value===row.link)&&
+    (!route210.value||route210.value===row.route)&&(!state210.value||state210.value===(row.online?'on':'off'))&&
+    [row.name,row.ip,row.mac].some(v=>String(v||'').toLowerCase().includes(q)));
+   summary210.textContent='Показано '+matches.length+' из '+data210.length+' · в сети среди показанных '+matches.filter(x=>x.row.online).length;
+   view210.replaceChildren();
+   if(!matches.length)return;
+   const table=E('table',{style:'width:100%;text-align:left;border-collapse:collapse'});
+   const line=(cells,tag)=>table.append(E('tr',{},cells.map(v=>E(tag,{style:'padding:8px;border-bottom:1px solid #8885;vertical-align:top;min-width:110px'},[v]))));
+   const pair=(a,b)=>E('div',{},[E('strong',{},a),E('div',{style:'font-size:12px;opacity:.8'},b)]);
+   line(['Роутер','Устройство','IP и MAC','Подключение','Правило маршрута'],'th');
+   for(const {ip,title,row,vpn} of matches)line([pair(title,ip||'Этот роутер'),pair(row.name||'Без имени',row.online?'В сети':'Не в сети'),
+    pair(row.ip||'—',row.mac||'—'),links210[row.link]||links210.unknown,pair(routes210[row.route]||'—',row.route==='direct'?'':vpn)],'td');
+   view210.append(table);
+  }
+  query210.oninput=render210;
+  for(const field of [peer210,link210,route210,state210])field.onchange=render210;
+  function reset210(){
+   epoch210++;data210=[];summary210.textContent='';view210.replaceChildren();notes210.replaceChildren();
+  }
+  async function refresh210(rows){
+   reset210();
+   if(!active23||!map210.open)return;
+   const id=epoch210,selected=peer210.value,items=[],notes=[];
+   const valid=()=>id===epoch210&&active23&&map210.open;
+   summary210.textContent='Загрузка устройств…';
+   peer210.replaceChildren(E('option',{value:''},'Все роутеры'));
+   for(const [ip,s] of rows){
+    if(!valid())return;
+    const title=s?.alias||(ip?'Сосед':'Локальная сеть'),key=ip||'local',label=title+(ip?' · '+ip:'');
+    peer210.append(E('option',{value:key},label));
+    if(!s){notes.push(label+' · нет связи');continue}
+    if(ip&&(s.restricted||!s.rights?.includes('clients'))){notes.push(label+' · нет права «Список устройств»');continue}
+    try{
+     const r=await requestFleet({op:'map210',ip});
+     if(!valid())return;
+     if(!Array.isArray(r.rows))throw Error();
+     const vpn=!r.enabled?'VPN выключен':!r.ready?'VPN не готов':'';
+     for(const row of r.rows)items.push({ip,title,row,vpn});
+     if(r.truncated)notes.push(label+' · показана часть устройств');
+    }catch(e){notes.push(label+' · карта недоступна. Проверьте права, связь и версию пакета.')}
+   }
+   if(!valid())return;
+   if(rows.some(([ip])=>(ip||'local')===selected))peer210.value=selected;
+   data210=items;
+   notes210.replaceChildren(...notes.map(text=>E('p',{},text)));
+   render210();
+  }
+  const map210=E('details',{style:box23},[E('summary',{style:'cursor:pointer;font-weight:bold'},'Карта устройств'),
+   E('p',{},'Устройства сгруппированы по роутерам. Показаны настроенные правила. Фактический маршрут зависит от сайта и доступности VPN. Данные ARP и DHCP могут отставать. Тип подключения виден только при наличии сведений о порте моста.'),
+   E('div',{style:group},[query210,peer210,state210,link210,route210,btn23('Обновить карту',()=>loadFleet())]),
+   summary210,notes210,view210]);
+  map210.ontoggle=()=>{if(map210.open)refresh210(sources210);else{reset210();query210.value=''}};
   function boardRender23(rows){
+   sources210=rows;if(map210.open)refresh210(rows);
    const table=E('table',{style:'width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:left'});
    const line=(items,head=false)=>{
     table.append(E('tr',{},items.map(v=>E(head?'th':'td',{style:'padding:10px 12px;border-bottom:1px solid #8884;vertical-align:middle;white-space:nowrap;text-align:left'},[v]))));
@@ -18735,7 +18857,7 @@ return view.extend({
       try{rows.push([ip,await requestFleet({op:'status',ip})])}catch(e){rows.push([ip,null])}
      }
      if(id===serial23&&active23){boardRender23(rows);total23(rows)}
-    }catch(e){stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
+    }catch(e){reset210();sources210=[];stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
     finally{if(id===serial23)schedule23()}
    },30000);
   }
@@ -18795,6 +18917,7 @@ return view.extend({
   }
   const trafficFleet=n=>(n/1048576).toFixed(1)+' МиБ';
   async function loadFleet(){
+   reset210();sources210=[];
    ++serial23;clearTimeout(timer23);schedule23();
    const a=await requestFleet({op:'list'});
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Основной контроллер не назначен');
@@ -18881,7 +19004,7 @@ return view.extend({
   fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
-   rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
+   map210,rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
    E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
@@ -18907,7 +19030,7 @@ return view.extend({
   function selectTab(index){
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
-   active23=pages[index][0]==='Роутеры';if(!active23){clear29();pass28.value="";++serial23;clearTimeout(timer23)}
+   active23=pages[index][0]==='Роутеры';if(!active23){map210.open=false;reset210();sources210=[];clear29();pass28.value="";++serial23;clearTimeout(timer23)}
    if(active23&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
    else{secret.value='';secret.style.display='none'}
    tsActive=pages[index][0]==='Tailscale';
@@ -18964,7 +19087,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.9.0-r1'
+logstep 'Начало установки 2.10.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
