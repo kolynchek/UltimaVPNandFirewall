@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=2acd7dc42ed598b9aab6047b1da523e0226eb8a2ef00492b47e60e0945aad939
+sha=319581ce3375f4e0aed9d787b1761065e087f1d2d8a11261a914ca6b042fb537
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -51,8 +51,16 @@ compat() {
  if [ "$force" = 1 ]; then echo "Внимание: $1. Продолжаю с --force." >&2
  else die "$1. Для принудительной установки добавьте --force."; fi
 }
-case "$board" in glinet,mt3000-snand|glinet,gl-mt3000|glinet,mt3000) ;; *) compat 'Модель не проверена на совместимость' ;; esac
-case "$release" in 25.12.*) ;; *) compat 'Версия вне проверенной ветки OpenWrt 25.12' ;; esac
+case "$board" in
+ glinet,mt3000-snand|glinet,gl-mt3000|glinet,mt3000) model='Beryl AX (GL-MT3000)' ;;
+ glinet,gl-mt3600be) model='Beryl 7 (GL-MT3600BE)' ;;
+ *) model='OpenWrt'; compat 'Модель не проверена на совместимость' ;;
+esac
+echo "Модель: $model"
+case "$board:$release" in
+ *:25.12.*|glinet,gl-mt3600be:25.12-SNAPSHOT) ;;
+ *) compat 'Версия вне поддерживаемой ветки OpenWrt 25.12' ;;
+esac
 command -v apk >/dev/null || die 'Требуется пакетный менеджер apk. Установка через opkg не поддерживается.'
 lan=br-lan
 if [ "$mode" != --build-only ]; then
@@ -110,7 +118,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.20.0-r1
+pkgver = 1.20.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -124,7 +132,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.20.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.20.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -551,7 +559,7 @@ cat > "$W/root/usr/libexec/beryl.html" <<'BERYL_FILE'
 <style>
 *{box-sizing:border-box}body{background:#0d1621;color:#e5eef9;font:16px/1.5 system-ui;margin:5vh auto;padding:16px;max-width:650px}small,output{color:#6ce5c1}h1{margin:0;font-size:38px;letter-spacing:-1px}section{background:#192736;padding:22px;border-radius:20px;margin:18px 0}label{display:block;font-size:14px;color:#bdd0df}input,select,button{border:1px solid #415366;background:#101a27;color:white;padding:12px;border-radius:10px;font:inherit;margin:6px 0 14px;width:100%}button{width:auto;background:#294157;cursor:pointer;margin:4px}button:first-child{background:#6ce5c1;color:#102936;font-weight:700}div{display:flex;gap:12px}div label{flex:1;min-width:0}p{color:#adc1d3;font-size:14px}#del{color:#ffb2a8}
 </style>
-<small>GL-MT3000　 /　 OPENWRT</small><h1>Kolynchek VPN</h1>
+<small>@BERYL_MODEL@　 /　 OPENWRT</small><h1>Kolynchek VPN</h1>
 <section><output id="status">Загрузка…</output><p>Белый список идёт напрямую. Остальной TCP и UDP из основной сети идёт через Xray. При активной фильтрации пересылка IPv6 заблокирована.</p>
 <button data-a="refresh">Обновить списки и подписку</button><button id="restart" data-a="restart">Перезапустить VPN</button><button data-a="stop">Выключить VPN</button></section>
 <section><label>Подписка<select id="profiles"></select></label>
@@ -1700,7 +1708,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.20.0-r1'
+VERSION='1.20.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -3412,6 +3420,9 @@ if [ "$lan" != br-lan ]; then
   sed -i "s/br-lan/$lan/g" "$W/$item"
  done
 fi
+panel="$W/root/usr/libexec/beryl.html"
+sed "s/@BERYL_MODEL@/$model/g" "$panel" >"$panel.tmp"
+mv "$panel.tmp" "$panel"
 python3 -B "$W/apk-builder.py" "$W"
 apk --allow-untrusted verify "$W"/*.apk
 if [ "$mode" = --build-only ]; then
@@ -3430,7 +3441,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.20.0-r1'
+logstep 'Начало установки 1.20.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
