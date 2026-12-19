@@ -1,5 +1,5 @@
 #!/bin/sh
-# Kolynchek VPN | OpenWrt with apk
+# Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
 set -eu
 umask 077
 die() { echo "$*" >&2; exit 1; }
@@ -10,7 +10,7 @@ for arg in "$@"; do
   --force) force=1 ;;
   --check|--verify|--build-only) mode=$arg ;;
   install) : ;;
-  -h|--help) echo 'sh install-openwrt25.sh [--check | --build-only] [--force]'; exit 0 ;;
+  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force]'; exit 0 ;;
   *) die "Неизвестный параметр $arg" ;;
  esac
 done
@@ -29,14 +29,26 @@ case "$board" in
  *) model='OpenWrt'; compat 'Модель не проверена на совместимость' ;;
 esac
 echo "Модель: $model"
-case "$board:$release" in
- *:25.12.*|glinet,gl-mt3600be:25.12-SNAPSHOT) ;;
- *) compat 'Версия вне поддерживаемой ветки OpenWrt 25.12' ;;
+pm=apk
+case "$release" in
+ 24.10.*)
+  [ "$model" = 'Beryl AX (GL-MT3000)' ] || compat 'Ветка 24.10 проверялась только для Beryl AX'
+  case "${release#24.10.}" in ''|*[!0-9]*) compat 'Нужен стабильный выпуск 24.10.x' ;; esac
+  pm=opkg ;;
+ 25.12.*) ;;
+ 25.12-SNAPSHOT) [ "$board" = glinet,gl-mt3600be ] || compat 'SNAPSHOT вне проверенных моделей' ;;
+ *) compat 'Версия вне поддерживаемых веток OpenWrt 24.10 и 25.12' ;;
 esac
-command -v apk >/dev/null || die 'Требуется пакетный менеджер apk. Установка через opkg не поддерживается.'
+command -v "$pm" >/dev/null || die "Для OpenWrt $release нужен $pm."
+echo "Пакетный менеджер: $pm"
+installed() {
+ if [ "$pm" = opkg ]; then
+  opkg status "$1" 2>/dev/null | grep -q '^Status: .* installed$'
+ else apk info -e "$1" >/dev/null 2>&1; fi
+}
 if [ "$mode" = --verify ]; then
  /etc/init.d/beryl enabled || die 'Автозапуск VPN не включён или пакет отсутствует.'
- for pkg in beryl-vpn luci-app-beryl; do apk info -e "$pkg" >/dev/null || die "Отсутствует пакет $pkg"; done
+ for pkg in beryl-vpn luci-app-beryl; do installed "$pkg" || die "Отсутствует пакет $pkg"; done
  python3 -B - <<'VERIFY'
 import json,subprocess,sys
 try:
@@ -79,14 +91,22 @@ if [ "$mode" != --build-only ]; then
  echo "LAN $lan ($ip). Проверка пройдена."
  [ "$mode" != --check ] || exit 0
  deps='openssh-client openssh-keygen openssh-sftp-client python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ if [ "$pm" = opkg ] && [ ! -f /usr/share/zoneinfo/Europe/Moscow ]; then deps="$deps zoneinfo-europe"; fi
  missing=''
  for dep in $deps; do
-  apk info -e "$dep" >/dev/null 2>&1 || missing="$missing $dep"
+  installed "$dep" || missing="$missing $dep"
  done
  if [ -n "$missing" ]; then
   echo "Установка зависимостей:$missing"
-  apk update
-  apk add $missing
+  if [ "$pm" = opkg ]; then
+   opkg update
+   opkg --noaction install $missing
+   opkg install $missing
+   for dep in $missing; do installed "$dep" || die "Не установлен $dep"; done
+  else
+   apk update
+   apk add $missing
+  fi
  fi
 fi
 command -v python3 >/dev/null || die 'Не найден Python 3.'
@@ -94,29 +114,55 @@ W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/."
 cat > "$W/apk-builder.py" <<'BERYL_FILE'
-"""Build unsigned APK v2 archives on the router from the embedded source trees."""
+"""Build IPK or APK v2 archives on the router from the embedded source trees."""
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
+ipk=sys.argv[2:]==['opkg']
+version='2.1.0-r2'
+def archive(items):
+    buf=io.BytesIO()
+    with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
+        for name,raw in items.items():
+            meta=tarfile.TarInfo('./'+name)
+            meta.size=len(raw)
+            tar.addfile(meta,io.BytesIO(raw))
+    return gzip.compress(buf.getvalue(),mtime=0)
+
 def build(name,tree,deps):
     root=base/tree
     files=[p for p in sorted(root.rglob('*')) if p.is_file() and p.suffix != '.pyc']
     data=io.BytesIO()
-    with tarfile.open(fileobj=data, mode='w',format=tarfile.PAX_FORMAT) as tar:
-        for directory in sorted({p.parent for p in files}):
-            meta=tarfile.TarInfo(str(directory.relative_to(root))+'/')
+    with tarfile.open(fileobj=data, mode='w',format=tarfile.USTAR_FORMAT if ipk else tarfile.PAX_FORMAT) as tar:
+        dirs={p.parent for p in files}
+        if ipk:dirs={p for p in root.rglob("*") if p.is_dir() and p.name!="__pycache__"}
+        for directory in sorted(dirs):
+            meta=tarfile.TarInfo(("./" if ipk else "")+str(directory.relative_to(root))+'/')
             meta.type=tarfile.DIRTYPE
             meta.mode=0o755
             tar.addfile(meta)
         for f in files:
-            meta=tar.gettarinfo(str(f),str(f.relative_to(root)))
+            meta=tar.gettarinfo(str(f),('./' if ipk else '')+str(f.relative_to(root)))
             meta.uid=meta.gid=0
             meta.uname=meta.gname='root'
             meta.mode=0o755 if f.name in ['beryl','beryl-fw','beryl-doh','beryl-guard'] and f.suffix=='' else 0o644
-            meta.pax_headers={'APK-TOOLS.checksum.SHA1':hashlib.sha1(f.read_bytes()).hexdigest()}
+            if ipk:meta.mtime=0
+            else:meta.pax_headers={'APK-TOOLS.checksum.SHA1':hashlib.sha1(f.read_bytes()).hexdigest()}
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
+    if ipk:
+        control=f"""Package: {name}
+Version: {version}
+Architecture: all
+Maintainer: Kolynchek
+Section: net
+Depends: {', '.join(deps.split())}
+Installed-Size: {sum(f.stat().st_size for f in files)}
+Description: Kolynchek VPN for OpenWrt
+"""
+        (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
+        return
     info=f"""pkgname = {name}
-pkgver = 2.0.1-r1
+pkgver = 2.1.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +176,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.0.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.1.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1023,7 +1069,19 @@ def rpc(method,*args):
     return subprocess.check_output(['xray','api',method,'-s',API,'-t','45',*args],
                                    stderr=subprocess.DEVNULL,timeout=60)
 
+def legacy_api():
+    if not Path('/bin/opkg').exists() and not Path('/usr/bin/opkg').exists():return False
+    result=subprocess.run(['xray','api'],capture_output=True,timeout=5,text=True)
+    commands={line.split()[0] for line in (result.stdout+result.stderr).splitlines() if line.strip()}
+    return 'lsrules' not in commands and {'adrules','statssys','ado'}<=commands
+
+def legacy_health():
+    return 'NumGoroutine' in json.loads(rpc('statssys'))
+
 def verify_rules(routing):
+    if legacy_api():
+        if not legacy_health():raise RuntimeError('No Xray API')
+        return
     expected=[(r['ruleTag'],r['outboundTag']) for r in routing['rules']]
     actual=[(r['ruleTag'],r['tag']) for r in json.loads(rpc('lsrules'))['rules']]
     if actual!=expected:
@@ -1033,7 +1091,8 @@ def replace_rules(routing):
     path=D/'routing.json'
     save(path.name,{'routing':routing})
     try:
-        rpc('adrules',str(path))
+        result=rpc('adrules',str(path))
+        if legacy_api() and json.loads(result)!={}:raise RuntimeError('Xray did not acknowledge routing')
         verify_rules(routing)
     finally:
         path.unlink(missing_ok=True)
@@ -3589,11 +3648,12 @@ CFG=P/'nas.json'
 LOG=P/'nas-result'
 BOARDS={'glinet,mt3000-snand','glinet,gl-mt3000','glinet,mt3000','glinet,gl-mt3600be'}
 def supported(board,release):
+    if release.startswith("24.10."):return board in BOARDS and board!="glinet,gl-mt3600be" and bool(re.fullmatch(r"24[.]10[.]\d+",release))
     return board in BOARDS and (bool(re.fullmatch(r'25\.12\.\d+',release)) or board=='glinet,gl-mt3600be' and release=='25.12-SNAPSHOT')
 def platform():
     board=Path('/tmp/sysinfo/board_name').read_text().strip()
     release=next(x for x in Path('/etc/openwrt_release').read_text().splitlines() if x.startswith('DISTRIB_RELEASE=')).split('=',1)[1].strip("'\"")
-    return dict(board=board,release=release,compatible=bool(supported(board,release) and shutil.which('apk')))
+    return dict(board=board,release=release,compatible=bool(supported(board,release) and shutil.which('opkg' if release.startswith('24.10.') else 'apk')))
 def report():
     fs=shutil.disk_usage('/overlay')
     chips=[]
@@ -3706,11 +3766,19 @@ CONF=P/'telegram.json'
 STATE=P/'tg-state'
 KINDS=['network','reserve','daily','limits','updates']
 DEFAULT=dict(enabled=False,chat='',router='Beryl',zone='Europe/Moscow',hour='09:00',events=KINDS)
+class ZoneError(ValueError):pass
+
 def zone(name):
     if name=='Router':return None
-    from zoneinfo import ZoneInfo
-    if not re.fullmatch('[A-Za-z0-9_+/-]{1,60}',name):raise ValueError()
-    return ZoneInfo(name)
+    if not isinstance(name,str) or not re.fullmatch('[A-Za-z0-9_+/-]{1,60}',name):raise ZoneError()
+    try:
+        from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
+        try:return ZoneInfo(name)
+        except ZoneInfoNotFoundError:
+            # OpenWrt zoneinfo-core includes the IANA alias for Europe/Moscow.
+            if name=='Europe/Moscow':return ZoneInfo('W-SU')
+            raise
+    except (ImportError,KeyError,ValueError,OSError) as exc:raise ZoneError() from exc
 def validate(x,old):
     c={k:x[k] for k in DEFAULT}
     c['token']=x.get('token') or old.get('token','')
@@ -3768,6 +3836,7 @@ def manage(action,x):
             CONF.unlink(missing_ok=True);c=DEFAULT
         else:
             try:c=validate(x,c) if action=='save' else dict(c,enabled=False)
+            except ZoneError:return dict(invalid=True,reason="zone")
             except Exception:return dict(invalid=True)
             write(CONF,c)
         STATE.unlink(missing_ok=True)
@@ -3877,7 +3946,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.0.1-r1'
+VERSION='2.1.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4276,18 +4345,24 @@ def dns():
 
 def xray():
     if not command('pidof','xray').strip(): return False,'Процесс не найден'
+    if b.legacy_api():return b.legacy_health(),'Xray · StatsService'
     rules=json.loads(command('xray','api','lsrules','-s',b.API,'-t','5'))['rules']
     return bool(rules),'API отвечает' if rules else 'Нет правил'
 
 def routing():
     rules=b.read('active.json')['routing']
-    live=json.loads(command('xray','api','lsrules','-s',b.API,'-t','5'))['rules']
-    if [(r['ruleTag'],r['outboundTag']) for r in rules['rules']]!=[(r['ruleTag'],r['tag']) for r in live]:
-        return False,'Правила Xray расходятся с конфигурацией'
+    legacy=b.legacy_api()
+    if not legacy:
+        live=json.loads(command('xray','api','lsrules','-s',b.API,'-t','5'))['rules']
+        if [(r['ruleTag'],r['outboundTag']) for r in rules['rules']]!=[(r['ruleTag'],r['tag']) for r in live]:
+            return False,'Правила Xray расходятся с конфигурацией'
     table=command('nft','list','table','inet','beryl_vpn')
     if 'tproxy' not in table or '12345' not in table: return False,'Нет перехвата TPROXY'
     if 'lookup 12345' not in command('ip','-4','rule','show') or 'dev lo' not in command('ip','-4','route','show','table','12345'):
         return False,'Проверьте таблицу 12345'
+    if legacy:
+        if not rules['rules'] or not b.legacy_health():return False,'Нет правил или ответа Xray'
+        return None,'TPROXY и таблица 12345 работают · Xray без lsrules, сверка недоступна'
     return True,'Xray, TPROXY и таблица 12345'
 
 def youtube():
@@ -16569,6 +16644,7 @@ return view.extend({
      msg30.textContent=r.ok?'Telegram подтвердил приём тестового сообщения.':(why[r.reason]||'Нет подтверждения от роутера. Проверьте чат.');
      return;
     }
+    if(r.invalid&&r.reason==='zone'){msg30.textContent='Часовой пояс недоступен. Проверьте название или укажите Router для времени роутера и сохраните ещё раз.';return}
     if(r.invalid){msg30.textContent='Проверьте токен, числовой Chat ID, имя, время и часовой пояс. Для смены чата повторите токен.';return}
     if(!r.config)throw Error();
     loaded30=true;
@@ -16883,8 +16959,11 @@ fi
 panel="$W/root/usr/libexec/beryl.html"
 sed "s/@BERYL_MODEL@/$model/g" "$panel" >"$panel.tmp"
 mv "$panel.tmp" "$panel"
-python3 -B "$W/apk-builder.py" "$W"
-apk --allow-untrusted verify "$W"/*.apk
+python3 -B "$W/apk-builder.py" "$W" "$pm"
+if [ "$pm" = apk ]; then apk --allow-untrusted verify "$W"/*.apk
+else
+ for pkg in "$W"/*.ipk; do tar -tzf "$pkg" | grep -q 'control.tar.gz' || die 'Ошибка сборки IPK'; done
+fi
 if [ "$mode" = --build-only ]; then
  echo "Packages in $W"
  trap - EXIT
@@ -16894,20 +16973,24 @@ if ! uci -q get 'dhcp.@dnsmasq[0]' >/dev/null || [ ! -x /etc/init.d/dnsmasq ]; t
  die 'Для DNS YouTube требуется dnsmasq.'
 fi
 [ -z "$(uci changes dhcp)" ] || die 'Сначала примените или отмените несохранённые изменения DHCP в LuCI.'
-apk --no-network --allow-untrusted add --simulate "$W"/*.apk
+if [ "$pm" = opkg ]; then
+ opkg --noaction --force-downgrade --force-reinstall install "$W"/*.ipk
+else apk --no-network --allow-untrusted add --simulate "$W"/*.apk; fi
 logdir=/tmp/kolynchek-update
 mkdir -p "$logdir"
 chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.0.1-r1'
+logstep 'Начало установки 2.1.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
  if [ -f "/etc/beryl/$f" ]; then sha256sum "/etc/beryl/$f" >>"$W/preserved"; fi
 done
-apk --no-network --allow-untrusted add "$W"/*.apk
+if [ "$pm" = opkg ]; then
+ opkg --force-downgrade --force-reinstall install "$W"/*.ipk
+else apk --no-network --allow-untrusted add "$W"/*.apk; fi
 logstep 'Пакеты установлены'
 if [ -n "$oldpid" ] && [ -f "/proc/$oldpid/cmdline" ] && grep -aq 'beryl-panel.py' "/proc/$oldpid/cmdline"; then
  /etc/init.d/beryl stop || :
@@ -16985,8 +17068,9 @@ while time.monotonic()<deadline:
             if not state.get('ready'): raise ValueError()
             stage='API Xray'
             active=json.loads(Path('/tmp/beryl-vpn/active.json').read_bytes())['routing']['rules']
-            live=json.loads(run('xray','api','lsrules','-s','127.0.0.1:10085','-t','5'))['rules']
-            if not active or [(r['ruleTag'],r['outboundTag']) for r in active]!=[(r['ruleTag'],r['tag']) for r in live]: raise ValueError()
+            import beryl
+            if not active:raise ValueError()
+            beryl.verify_rules({'rules':active})
             stage='TPROXY'
             if b'tproxy' not in run('nft','list','table','inet','beryl_vpn'): raise ValueError()
         log('Проверка службы пройдена '+VERSION)
@@ -17004,7 +17088,7 @@ if [ -s "$W/preserved" ]; then
  sha256sum -c "$W/preserved" || { logstep 'Настройки изменились'; die 'Настройки изменились'; }
  logstep 'Настройки и личные правила совпадают'
 fi
-apk info -e beryl-vpn luci-app-beryl
+for pkg in beryl-vpn luci-app-beryl; do installed "$pkg" || die "Не установлен $pkg"; done
 lan_result=$(python3 -B /usr/libexec/beryl_lan.py) || { logstep 'Ошибка проверки локального домена'; exit 1; }
 logstep "$lan_result"
 echo "$lan_result"
