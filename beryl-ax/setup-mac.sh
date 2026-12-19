@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=7b9280a5fb9983d760ed29941341c55feab9ca7f17e2241317aa18e74929f0c0
+sha=02677795bdc07c8941188408796f07914d909d99c37e237425a713775ddb6e9a
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -241,7 +241,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.10.0-r1'
+version='2.11.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -286,7 +286,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.10.0-r1
+pkgver = 2.11.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -300,7 +300,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.10.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.11.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -952,8 +952,8 @@ try:
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
 threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
-import beryl_schedule,beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
-for work in (beryl_schedule.worker,beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
+import beryl_history211,beryl_schedule,beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
+for work in (beryl_history211.worker,beryl_schedule.worker,beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
     threading.Thread(target=work,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
@@ -3094,6 +3094,9 @@ def execute(x,commit,pick=None,patch=None):
     if REQUIRED.get(op)=='vault':
         import beryl_vault
         return beryl_vault.receive(x,digest(read(ACCESS,{})['hash']))
+    if op=='history211':
+        import beryl_history211
+        return beryl_history211.report(x.get('days',1))
     if op=='map210':
         import beryl_map
         return beryl_map.report()
@@ -3253,6 +3256,9 @@ def action(x):
         if not re.fullmatch(r'[\w .()+-]{0,32}',value) or re.search(r'[a-zA-Z0-9_-]{28,}',value):raise ValueError()
         write(P/'quality-provider',value)
         return dict(ok=True)
+    if op=='history211' and not x.get('ip'):
+        import beryl_history211
+        return beryl_history211.report(x.get('days',1))
     if op=='map210' and not x.get('ip'):
         import beryl_map
         return beryl_map.report()
@@ -3310,7 +3316,7 @@ def action(x):
         nodes.pop(x['ip'],None)
         write(NODES,nodes)
     elif op!='list':
-        if op not in ('map210','quality26','status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
+        if op not in ('history211','map210','quality26','status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
         if op=='sync':x['value']=config()[x['kind']]
         return call(nodes[x['ip']],x)
     try:addr=own()
@@ -3670,6 +3676,107 @@ if __name__=='__main__':
     try: result=roundtrip(json.load(sys.stdin))
     except Exception: result={'error':True}
     print(json.dumps(result))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_history211.py" <<'BERYL_FILE'
+"""Router-local ten-minute buckets. Only anonymous aggregates leave the router."""
+import json,shutil,time
+from pathlib import Path
+from beryl_devices import D,P,read,write,atomic
+
+NAME='history211'
+KEYS=('cpu','ram','wan','vpn')
+LIMIT=128*1024
+
+def load():
+    state=read(D/NAME,None)
+    if state is not None:return state
+    state=read(P/NAME,{})
+    # Never carry partial streaks or monotonic timers across boots.
+    state.pop('streak',None)
+    state.pop('checkpoint',None)
+    return state
+
+def tick(now,cpu,ram,wan,vpn,enabled=True):
+    if now<1700000000:return
+    state=load()
+    last=state.get('last',0)
+    if 0<=now-last<45:return
+    bucket=now//600*600
+    rows=[row for row in state.get('rows',[]) if bucket-7*86400<row[0]<=bucket]
+    if not rows or rows[-1][0]!=bucket:rows.append([bucket]+[0]*8)
+    row=rows[-1]
+    events=[e for e in state.get('events',[]) if now-7*86400<e['time']<=now]
+    active=state.get('active',{}) if now>=last else {}
+    if not enabled:
+        active.pop('vpn',None)
+        vpn=None
+    streak=state.get('streak',{}) if 0<now-last<=90 else {}
+    for i,(key,value) in enumerate(zip(KEYS,(cpu,ram,wan,vpn))):
+        if value is None:
+            streak.pop(key,None)
+            continue
+        if i>=2:value=100 if value else 0
+        value=max(0,min(100,round(value)))
+        row[1+2*i]+=value
+        row[2+2*i]+=1
+        down=value>=90 if i<2 else value==0
+        if down==active.get(key,False):
+            streak.pop(key,None)
+            continue
+        streak[key]=streak.get(key,0)+1
+        if streak[key]>=3:
+            events.append(dict(time=now,key=key,down=down))
+            active[key]=down
+            streak.pop(key)
+    state.update(rows=rows,events=events[-100:],active=active,streak=streak,last=now)
+    mono=time.monotonic()
+    start=state.setdefault('checkpoint',mono)
+    if mono-start>=3600:
+        state['checkpoint']=mono
+        write(D/NAME,state)
+        raw=json.dumps(state,separators=(',',':')).encode()
+        if len(raw)<=LIMIT and shutil.disk_usage(P).free>=6*1024*1024+LIMIT:
+            atomic(P/NAME,raw)
+    else:write(D/NAME,state)
+
+def report(days=1,now=None):
+    if type(days)!=int or days not in (1,7):raise ValueError()
+    now=int(time.time()) if now is None else now
+    step=600 if days==1 else 3600
+    state=load()
+    groups={}
+    begin=now//step*step-days*86400+step
+    for row in state.get('rows',[]):
+        if not begin<=row[0]<=now:continue
+        point=groups.setdefault(row[0]//step*step,[0]*8)
+        for i,v in enumerate(row[1:]):point[i]+=v
+    points=[[stamp]+[round(r[i]/r[i+1],1) if r[i+1] else None for i in range(0,8,2)]
+            for stamp,r in sorted(groups.items())]
+    return dict(points=points,events=[e for e in state.get('events',[]) if now-days*86400<e['time']<=now],
+                step=step,now=now)
+
+def worker():
+    previous=None
+    seen=None
+    while True:
+        started=time.monotonic()
+        try:
+            v=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+            total,idle=sum(v),sum(v[3:5])
+            cpu=None
+            if previous and started-previous[2]<=90 and total>previous[0]:cpu=100*(1-(idle-previous[1])/(total-previous[0]))
+            previous=total,idle,started
+            mem={l.split(':')[0]:int(l.split()[1]) for l in Path('/proc/meminfo').read_text().splitlines()}
+            ram=100*(1-mem['MemAvailable']/mem['MemTotal'])
+            sample=read(D/'tg-probe',[])
+            wan=vpn=None
+            if sample and sample[0]!=seen and 0<=time.monotonic()-sample[0]<90:
+                seen,wan,vpn=sample
+            enabled=read(P/'settings',{}).get('enabled')
+            tick(int(time.time()),cpu,ram,wan,vpn,enabled)
+        except Exception:pass
+        time.sleep(max(1,60-time.monotonic()+started))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_lan.py" <<'BERYL_FILE'
@@ -4338,13 +4445,13 @@ def record(m,op,result):
 def _record(m,op,result):
     if not f.D.exists():return
     path=f.D/'roles29-log'
-    if op not in ('status','diagnose','progress','restart','grant','revoke','rights','control','exit25','detail',*f.REQUIRED):op='other'
+    if op not in ('history211','status','diagnose','progress','restart','grant','revoke','rights','control','exit25','detail',*f.REQUIRED):op='other'
     # Never include arguments, addresses, tokens or server responses.
     row=dict(time=int(time.time()),name=m.get('name','Основной роутер'),action=op,result=result,id=m.get('id','primary'))
     with (f.D/'roles29-audit.lock').open('a') as fd:
         fcntl.flock(fd,fcntl.LOCK_EX)
         rows=f.read(path,[])
-        if op in ('progress','status') and any(all(x[k]==row[k] for k in ('id','action','result')) and 0<=row['time']-x['time']<300 for x in rows):return
+        if op in ('progress','status','history211') and any(all(x[k]==row[k] for k in ('id','action','result')) and 0<=row['time']-x['time']<300 for x in rows):return
         f.write(path,[row]+rows[:99])
 
 def action(x):
@@ -5025,7 +5132,8 @@ from beryl_devices import P,D,read,write
 CONF=P/'telegram.json'
 STATE=P/'tg-state'
 KINDS=['network','reserve','daily','limits','updates']
-DEFAULT=dict(enabled=False,chat='',router='Beryl',zone='Europe/Moscow',hour='09:00',events=KINDS)
+DEFAULT=dict(enabled=False,chat='',router='Beryl',zone='Europe/Moscow',hour='09:00',events=KINDS.copy())
+KINDS.append("incidents")
 class ZoneError(ValueError):pass
 
 def zone(name):
@@ -5133,9 +5241,57 @@ def summary(day):
         a,b=obs.get(k,[0,0]);return ('%.1f%%'%(100*a/b)) if b else 'нет замеров'
     def volume(k):return ('%.2f МиБ'%(sum(row.get(k,[]))/1048576)) if row else 'нет данных'
     return day+' по времени роутера · Интернет '+rate('wan')+' · VPN '+rate('vpn')+' · через VPN '+volume('vpn')+' · напрямую '+volume('direct')
+def incidents(st,now,cfg):
+    """Advance the durable cursor only for new events, never for a poll."""
+    labels={'wan':('Интернет недоступен','Интернет восстановлен'),
+            'vpn':('VPN недоступен','VPN восстановлен'),
+            'cpu':('Высокая нагрузка на процессор','Нагрузка на процессор снизилась'),
+            'ram':('Высокое использование ОЗУ','Использование ОЗУ снизилось')}
+    since=st.setdefault('incidentSince',now)
+    for event in read(D/'history211',{}).get('events',[]):
+        k=event['key']
+        if k not in labels or not since<event['time']<=now:continue
+        st['incidentSince']=max(st['incidentSince'],event['time'])
+        if k=='vpn' and not cfg.get('enabled'):continue
+        key='incident-'+k
+        stamp=time.strftime('%d.%m %H:%M',time.localtime(event['time']))
+        put(st,key,stamp+' · '+labels[k][0 if event['down'] else 1])
+
+def peer_alert(st,peers,wan,clock):
+    """One bounded status request per worker pass, ephemeral counters."""
+    import beryl_fleet as f
+    nodes={f.digest(v)[:8]:v for v in read(f.NODES,{}).values()}
+    for key in list(peers):
+        if key not in nodes:peers.pop(key)
+    for key in list(st.get('queue',{})):
+        if key.startswith('peer-') and key[5:] not in nodes:st['queue'].pop(key)
+    if wan is not True:
+        for record in peers.values():record['miss']=0
+        return
+    if not nodes:return
+    key=min(nodes,key=lambda k:peers.get(k,{}).get('next',0))
+    r=peers.setdefault(key,dict(miss=0,seen=False,alert=False))
+    if r.get('next',0)>clock:return
+    if clock-r.get('next',clock)>180:r['miss']=0
+    r['next']=clock+120
+    try:ok='ready' in f.call(nodes[key],dict(op='status',ip=nodes[key][0]))
+    except Exception:ok=False
+    if ok:
+        r.update(miss=0,seen=True)
+        if r['alert']:
+            r['alert']=False
+            put(st,'peer-'+key,'Связь с роутером '+key+' восстановлена')
+    elif r['seen'] and not r['alert']:
+        r['miss']+=1
+        if r['miss']>=3:
+            r['alert']=True
+            put(st,'peer-'+key,'Роутер '+key+' трижды не ответил. Проверьте Tailscale и доступ.')
+
 def tick(c,st,now,sample,cfg):
     events=c['events']
-    if 'network' in events and sample:
+    if 'incidents' in events:
+        incidents(st,now,cfg)
+    elif 'network' in events and sample:
         wan,vpn=sample
         transition(st,'wan',wan,now)
         if cfg.get('enabled'):transition(st,'vpn',vpn,now)
@@ -5178,10 +5334,15 @@ def switched(reason,target,back):
         write(D/'tg-switch',dict(id=time.time_ns(),node=label(target),back=back,why='замедление' if reason=='quality' else 'сбой туннеля'))
 def worker():
     retry=delay=0
+    peers={}
+    previous=None
     while True:
         time.sleep(10)
         try:
             c=read(CONF,{})
+            if c!=previous:
+                peers.clear()
+                previous=c
             if not c.get('enabled') or time.time()<1700000000:
                 retry=delay=0
                 continue
@@ -5191,6 +5352,9 @@ def worker():
             if sample and time.monotonic()-sample[0]>110:sample=None
             tick(c,st,int(time.time()),sample[1:] if sample else None,read(P/'settings',{}))
             if read(CONF,{})!=c:continue
+            if 'incidents' in c['events']:
+                peer_alert(st,peers,sample[1] if sample else None,time.monotonic())
+                if read(CONF,{})!=c:continue
             if st!=old:write(STATE,st)
             q=st.get('queue',{})
             if not q or time.monotonic()<retry:continue
@@ -5405,7 +5569,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.10.0-r1'
+VERSION='2.11.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -18306,7 +18470,7 @@ return view.extend({
   const tgBox30=E('div',{style:box23}),msg30=E('p',{'aria-live':'polite'});
   const input30=(key,type='text')=>E('input',{type,'aria-label':key,autocomplete:'off',style:type==='checkbox'?'':'width:100%;max-width:380px'});
   const tg30={commands:E('input',{type:'checkbox'}),router:input30('Имя роутера'),token:input30('Токен Telegram','password'),chat:input30('Chat ID'),zone:input30('Часовой пояс'),hour:input30('Время отчёта','time'),enabled:input30('Отправлять уведомления','checkbox')};
-  const topics30={network:'Интернет и VPN',reserve:'Авторезерв и возврат',daily:'Суточный отчёт',limits:'Лимиты и сроки',updates:'Подписанные обновления'};
+  const topics30={network:'Интернет и VPN',reserve:'Авторезерв и возврат',daily:'Суточный отчёт',limits:'Лимиты и сроки',updates:'Подписанные обновления',incidents:'Инциденты и восстановление'};
   const checks30=Object.fromEntries(Object.keys(topics30).map(k=>[k,E('input',{type:'checkbox'})]));
   let loaded30=false,busy30=false;
   async function tgCall30(op){
@@ -18374,6 +18538,7 @@ return view.extend({
    row('Имя роутера',tg30.router),row('Токен',tg30.token),row('Chat ID',tg30.chat),
    row('Часовой пояс',tg30.zone),E('small',{},'Например Europe/Moscow или Router для времени роутера. Сводка за предыдущий день по часам роутера.'),row('Время отчёта',tg30.hour),
    E('div',{style:group},Object.entries(checks30).map(([k,v])=>E('label',{},[v,' '+topics30[k]]))),
+   E('small',{},'«Инциденты и восстановление» заменяет быстрые оповещения об интернете и VPN. Требуются три замера подряд. Также проверяются нагрузка и доступность связанных роутеров.'),
    E('p',{},[E('label',{},[tg30.enabled,' Отправлять уведомления'])]),E('p',{},[E('label',{},[tg30.commands,' Принимать команды в личном чате'])]),
    E('small',{},'Включите только на одном роутере с отдельным ботом. /status покажет коды связанных роутеров. /diag КОД запускает проверку, /result КОД показывает итог, /restart КОД требует подтверждения в течение минуты. /cancel отменяет запрос. Команды доступны владельцу чата.'),msg30,
    E('div',{style:group},[['save','Сохранить Telegram'],['test','Отправить тест'],['status','Обновить статус'],['off','Отключить отправку'],['forget','Удалить токен']].map(([key,title])=>btn14(title,()=>tgCall30(key)))),
@@ -18755,7 +18920,7 @@ return view.extend({
      const expiry=m.expired?'Доступ истёк':m.expires?'До '+stamp29(m.expires):'Без срока';
      users29.append(E('div',{style:group},[E('strong',{},m.name+' · '+m.id.slice(0,6)),E('span',{},[m.ip,roleLabels29[m.role],expiry].join(' · ')),btn23('Отозвать доступ',()=>roles29('revoke',m))]));
     }
-    const actions={map210:'Карта устройств',rights:'Права',control:'Управление',detail:'Подробности',exit25:'Резервный выход',vaultList:'Список копий',vaultCommit:'Сохранение копии',quality26:'Качество серверов',preview24:'Предпросмотр',apply24:'Применение настроек',auto24:'Автосинхронизация',undo24:'Отмена синхронизации',pick:'Выбор сервера',sync:'Синхронизация',check:'Проверка обновлений',install:'Установка обновления',rollback:'Откат',reboot:'Перезагрузка',other:'Другой запрос',grant:'Выдача доступа',revoke:'Отзыв доступа',status:'Сводка',progress:'Результаты диагностики',diagnose:'Запуск диагностики',restart:'Перезапуск VPN'};
+    const actions={history211:'История доступности',map210:'Карта устройств',rights:'Права',control:'Управление',detail:'Подробности',exit25:'Резервный выход',vaultList:'Список копий',vaultCommit:'Сохранение копии',quality26:'Качество серверов',preview24:'Предпросмотр',apply24:'Применение настроек',auto24:'Автосинхронизация',undo24:'Отмена синхронизации',pick:'Выбор сервера',sync:'Синхронизация',check:'Проверка обновлений',install:'Установка обновления',rollback:'Откат',reboot:'Перезагрузка',other:'Другой запрос',grant:'Выдача доступа',revoke:'Отзыв доступа',status:'Сводка',progress:'Результаты диагностики',diagnose:'Запуск диагностики',restart:'Перезапуск VPN'};
     for(const e of r.audit)logs29.append(E('p',{},[stamp29(e.time),e.name+(e.id&&e.id!=='primary'?' · '+e.id.slice(0,6):''),actions[e.action]||'Другой запрос',e.result].join(' · ')));
     if(!r.audit.length)logs29.append(E('p',{},'Событий пока нет.'));
     message29.textContent=kind==='grant'?'Доступ выдан.':kind==='revoke'?'Доступ отозван.':'Данные обновлены.';
@@ -18774,6 +18939,70 @@ return view.extend({
    message29,codeBox29,users29,btn23('Обновить пользователей и журнал',()=>roles29('list')),
    E('h4',{},'Журнал доступа'),E('small',{},'До 100 событий в памяти роутера. Повторы запросов сводки и результатов объединяются за 5 минут.'),logs29]);
   rolesPanel29.ontoggle=()=>{if(rolesPanel29.open)roles29('list');else clear29()};
+  const period211=E('select',{'aria-label':'Период истории'},[E('option',{value:'1'},'24 часа'),E('option',{value:'7'},'7 дней')]),
+   results211=E('div'),labels211={wan:'Интернет',vpn:'VPN',cpu:'Процессор',ram:'ОЗУ'};
+  let epoch211=0;
+  function reset211(){epoch211++;results211.replaceChildren()}
+  function graph211(card,r,days){
+   if(!Array.isArray(r.points)||!Array.isArray(r.events)||![600,3600].includes(r.step)||!Number.isFinite(r.now))throw Error();
+   const n=days*86400/r.step,end=Math.floor(r.now/r.step),start=end-n+1,
+    stamp=s=>new Date(s*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}),
+    points=new Map(r.points.map(p=>[Math.floor(p[0]/r.step),p])),
+    slots=Array.from({length:n},(_,i)=>points.get(start+i)),count=slots.filter(Boolean).length;
+   card.append(E('small',{},stamp(start*r.step)+' – '+stamp(r.now)+' · Интервал '+r.step/60+' мин · С данными '+count+' из '+n));
+   if(!count)card.append(E('p',{},'Измерений за этот период пока нет.'));
+   else{
+    const detail=E('small',{},'Наведите на график или коснитесь его для просмотра интервала.');
+    for(const [key,column] of [['wan',3],['vpn',4],['cpu',1],['ram',2]]){
+     const label=labels211[key],values=slots.map(p=>p?.[column]),fmt=v=>Number.isFinite(v)?v.toLocaleString('ru-RU',{maximumFractionDigits:1})+'%':'нет данных';
+     const canvas=E('canvas',{width:n*7,height:42,style:'width:100%;height:42px;display:block',role:'img','aria-label':label+' · '+fmt(values[n-1])});
+     const ctx=canvas.getContext('2d');
+     values.forEach((v,i)=>{
+      ctx.fillStyle='rgba(128,128,128,.18)';ctx.fillRect(i*7,0,6,42);
+      if(!Number.isFinite(v))return;
+      ctx.fillStyle=(column>=3?v<100:v>=90)?'#e47837':column>=3?'#1aab98':'#518fd4';
+      const h=Math.max(2,Math.min(42,v*.42));ctx.fillRect(i*7,42-h,6,h);
+     });
+     canvas.onpointermove=canvas.onpointerdown=e=>{
+      const b=canvas.getBoundingClientRect(),i=Math.max(0,Math.min(n-1,Math.floor((e.clientX-b.left)*n/b.width)));
+      detail.textContent=stamp((start+i)*r.step)+' · '+label+' · '+fmt(values[i]);
+     };
+     card.append(E('div',{style:'margin-top:8px'},label+' · '+fmt(values[n-1])),canvas);
+    }
+    card.append(detail);
+   }
+   const events=r.events.filter(e=>e.time>=r.now-days*86400&&e.time<=r.now&&Object.prototype.hasOwnProperty.call(labels211,e.key)).reverse();
+   card.append(E('h4',{},'События · '+events.length));
+   const log=E('div',{style:'max-height:12em;overflow:auto'});
+   for(const e of events){
+    const high=e.key==='cpu'||e.key==='ram';
+    log.append(E('p',{},[stamp(e.time),labels211[e.key],e.down?(high?'высокая нагрузка':'нет связи'):(high?'нагрузка снизилась':'связь восстановлена')].join(' · ')));
+   }
+   card.append(log);
+  }
+  async function refresh211(rows){
+   reset211();
+   if(!active23||!history211.open)return;
+   const epoch=epoch211,valid=()=>epoch===epoch211&&active23&&history211.open,days=period211.value==='7'?7:1;
+   if(!rows.length){results211.append(E('p',{},'Ожидаем сводку роутеров…'));return}
+   for(const [ip,s] of rows){
+    if(!valid())return;
+    const card=E('div',{style:box23},[E('h4',{},(s?.alias||(ip?'Сосед':'Этот роутер'))+(ip?' · '+ip:''))]);
+    results211.append(card);
+    if(!s||s.restricted){card.append(E('p',{},!s?'Нет связи с роутером':'История недоступна для этой роли'));continue}
+    const status=E('p',{},'Загрузка истории…');card.append(status);
+    try{
+     const r=await requestFleet({op:'history211',ip,days});
+     if(!valid())return;
+     graph211(card,r,days);status.textContent='';
+    }catch(e){if(valid())status.textContent='История недоступна. Проверьте связь и версию пакета на роутере.'}
+   }
+  }
+  const history211=E('details',{style:box23},[E('summary',{style:'cursor:pointer;font-weight:bold'},'История доступности и нагрузки'),
+   E('p',{},'Доступность интернета и VPN рассчитана по известным замерам. Для процессора и ОЗУ показана средняя нагрузка. Серые интервалы без столбиков означают отсутствие данных. Событие фиксируется после трёх последовательных замеров. Значения у графиков относятся к последнему интервалу. Время браузера.'),
+   E('div',{style:group},[period211,btn23('Обновить историю',()=>refresh211(sources210))]),results211]);
+  period211.onchange=()=>refresh211(sources210);
+  history211.ontoggle=()=>{if(history211.open)refresh211(sources210);else reset211()};
   const links210={wifi:'Wi-Fi',ethernet:'Ethernet',unknown:'Не определено'},
    routes210={proxy:'Через VPN',direct:'Напрямую',list:'По спискам',pin:'Закреплённый сервер'};
   const filter210=(name,labels)=>E('select',{'aria-label':name},[E('option',{value:''},name),...Object.entries(labels).map(([k,v])=>E('option',{value:k},v))]);
@@ -18838,7 +19067,7 @@ return view.extend({
    summary210,notes210,view210]);
   map210.ontoggle=()=>{if(map210.open)refresh210(sources210);else{reset210();query210.value=''}};
   function boardRender23(rows){
-   sources210=rows;if(map210.open)refresh210(rows);
+   sources210=rows;if(history211.open)refresh211(rows);if(map210.open)refresh210(rows);
    const table=E('table',{style:'width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:left'});
    const line=(items,head=false)=>{
     table.append(E('tr',{},items.map(v=>E(head?'th':'td',{style:'padding:10px 12px;border-bottom:1px solid #8884;vertical-align:middle;white-space:nowrap;text-align:left'},[v]))));
@@ -18885,7 +19114,7 @@ return view.extend({
       try{rows.push([ip,await requestFleet({op:'status',ip})])}catch(e){rows.push([ip,null])}
      }
      if(id===serial23&&active23){boardRender23(rows);total23(rows)}
-    }catch(e){reset210();sources210=[];stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
+    }catch(e){reset211();reset210();sources210=[];stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
     finally{if(id===serial23)schedule23()}
    },30000);
   }
@@ -18945,7 +19174,7 @@ return view.extend({
   }
   const trafficFleet=n=>(n/1048576).toFixed(1)+' МиБ';
   async function loadFleet(){
-   reset210();sources210=[];
+   reset211();reset210();sources210=[];
    ++serial23;clearTimeout(timer23);schedule23();
    const a=await requestFleet({op:'list'});
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Основной контроллер не назначен');
@@ -19032,7 +19261,7 @@ return view.extend({
   fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
-   map210,rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
+   history211,map210,rolesPanel29,vault28,quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
    E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
@@ -19058,7 +19287,7 @@ return view.extend({
   function selectTab(index){
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
-   active23=pages[index][0]==='Роутеры';if(!active23){map210.open=false;reset210();sources210=[];clear29();pass28.value="";++serial23;clearTimeout(timer23)}
+   active23=pages[index][0]==='Роутеры';if(!active23){history211.open=false;map210.open=false;reset211();reset210();sources210=[];clear29();pass28.value="";++serial23;clearTimeout(timer23)}
    if(active23&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
    else{secret.value='';secret.style.display='none'}
    tsActive=pages[index][0]==='Tailscale';
@@ -19115,7 +19344,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.10.0-r1'
+logstep 'Начало установки 2.11.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
