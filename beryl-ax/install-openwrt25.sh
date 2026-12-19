@@ -116,7 +116,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.26.0-r1
+pkgver = 1.27.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +130,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.26.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.27.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -342,6 +342,33 @@ def commit(new):
 
 import beryl_plus as plus
 import beryl_safety as safety
+import beryl_handover as handover,beryl_link as link
+pending=False
+def queue27(new,reason):
+    global pending,health_status
+    if not cfg.get('enabled') or not worker or worker.poll()!=None:return False
+    if new.get('current')!=cfg.get('current') and any(v.startswith('pin:') for v in plus.read(P/'devices',{}).values()):return False
+    if not handover.queue(new,reason):return False
+    cancel()
+    pending=True
+    health_status='Подготовка маршрута'
+    return True
+
+def finish27():
+    global pending,cfg,next_test,fails,offset,health_status,recoveries,probe_at
+    if not pending:return False
+    if handover.QUEUE.exists() and worker and worker.poll()==None:return True
+    pending=False
+    handover.QUEUE.unlink(missing_ok=True)
+    state=plus.read(handover.STATE,{})
+    if state.get('busy'):plus.write(handover.STATE,dict(ok=False,busy=False))
+    cfg=json.loads(F.read_text())
+    next_test=time.monotonic()+3
+    fails=offset=recoveries=0
+    probe_at=time.monotonic()+120
+    health_status='Ожидание проверки' if state.get('ok') else 'Сервер не прошёл проверку'
+    return False
+
 repair_at=0
 def emergency():
     global event
@@ -385,7 +412,7 @@ def supervise():
         request['gate']=gate
         preferred=cfg.get('preferred')
         request['home']=cfg.get('home')
-        if preferred and (preferred!=current or request['home']!=None) and now>=probe_at and not gate:
+        if now>=plus.read(D/'hold',0) and preferred and (preferred!=current or request['home']!=None) and now>=probe_at and not gate:
             request['probe']=preferred
         monitor=subprocess.Popen(['python3','-B','/usr/libexec/beryl_health.py'],stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
@@ -464,6 +491,9 @@ def supervise():
             health_status='Лимит перезапусков · пауза'
             next_test=now+30
             return
+        if queue27(new,'quality' if result.get('degraded') else 'reserve'):
+            cool[old]=now+600
+            return
         commit(new)
         cool[old]=now+600
         event=time.strftime('%H:%M')+' · '+old+' → '+target
@@ -533,6 +563,7 @@ class Panel(HTTPServer):
 
     def service_actions(self):
         global next_test,health_status
+        if finish27():return
         # Run the existing locked catalogue worker even when LuCI is closed.
         if time.monotonic()>=self.next_catalog:
             self.next_catalog=time.monotonic()+60
@@ -574,6 +605,10 @@ def apply(reserve=False,pick=False,shutdown=False):
         worker.wait()
     plus.write(D/'generation',time.monotonic_ns())
     if 'server' in globals():server.next_audit=0
+    handover.QUEUE.unlink(missing_ok=True)
+    handover.STATE.unlink(missing_ok=True)
+    (D/'hold').unlink(missing_ok=True)
+    (D/'trend').unlink(missing_ok=True)
     (D/'status').unlink(missing_ok=True)
     (D/'startup').unlink(missing_ok=True)
     (D/'confirmed').unlink(missing_ok=True)
@@ -634,6 +669,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<n<8192: raise ValueError()
             x=json.loads(self.rfile.read(n))
             action=x['action']
+            if finish27():raise ValueError()
             if action=='protection':
                 safety.change(x['name'],cfg['enabled'])
                 return self.respond(b'{}')
@@ -691,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
                 new.pop("home",None)
                 new.pop("preferred",None)
                 new.update(current=name,server=choice,interval=str(int(x['interval'])),enabled=action=='start')
+            if pick and queue27(new,'manual'):return self.respond(b'{"queued":true}')
             removed=set(cfg['profiles'].values())-set(new['profiles'].values())
             previous=cfg['profiles'].get(cfg['current'])
             commit(new)
@@ -943,8 +980,11 @@ API='127.0.0.1:10085'
 import beryl_sites as sites
 import beryl_devices as devices
 import beryl_features as features
+import beryl_link as link,beryl_handover as handover
 
 def prepare(cfg,personal=None,choices=None):
+    handover.canonical(cfg)
+    cfg['outbounds']=[link.tune(o) if o.get('tag') in ('proxy','beryl-relay') else o for o in cfg['outbounds']]
     # Explicit listener survives a complete replacement of routing rules.
     cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
     cfg['inbounds']=[{'tag':'health','listen':'127.0.0.1','port':10809,'protocol':'socks','settings':{'auth':'noauth'}},cfg['inbounds'][-1]]
@@ -988,6 +1028,7 @@ def replace_rules(routing):
         path.unlink(missing_ok=True)
 
 def update_live(current,routing):
+    handover.remap(routing,current['outbounds'][0]['tag'])
     old=current['routing']
     if old==routing:
         verify_rules(old)
@@ -1095,6 +1136,10 @@ def main():
                 status('Xray остановился',names)
                 sys.exit(1)
             if child:
+                result27=handover.handle(sys.modules[__name__],summary)
+                if result27:
+                    wanted,names,summary=result27
+                    due=time.monotonic()+interval if interval else float('inf')
                 try: devices.refresh_clients(usage)
                 except Exception: pass
             if child and time.monotonic()>=retry_sites:
@@ -1236,6 +1281,8 @@ def main():
     finally:
         stop_stats.set()
         sampler.join(timeout=5)
+        try:link.sync()
+        except Exception:pass
         try: devices.sync()
         except Exception: pass
         if child and child.poll() is None:
@@ -1251,7 +1298,7 @@ import base64,gzip,hashlib,hmac,io,json,os,secrets,subprocess as sp,sys,tempfile
 from datetime import date
 import beryl_devices as dev,beryl_plus as plus,beryl_groups,beryl_sites
 from beryl_devices import D,P,read,write,atomic
-FILES=('settings','preferences','sites','devices','switches','ts-history.json','via.json','groups.json','protection.json','usage.gz')
+FILES=('settings','preferences','sites','devices','switches','ts-history.json','via.json','groups.json','protection.json','link.json','usage.gz')
 LIMIT=4194304
 SIZE=12000
 
@@ -1273,6 +1320,8 @@ def validate(data):
     if data.get('protection.json',{'mode':'normal'}).get('mode') not in ('normal','strict','emergency'):raise ValueError()
     import beryl_features
     beryl_features.validate(data.get('groups.json',[]))
+    import beryl_link
+    if 'link.json' in data:beryl_link.validate(data['link.json'])
     if 'preferences' in data:plus.validate(data['preferences'])
     if beryl_sites.normalize('\n'.join(data['sites']))!=data['sites']:raise ValueError()
     for k,v in data.get('devices',{}).items():
@@ -1744,7 +1793,7 @@ def sample(data,stats,identity,keys,now,today):
             else:continue
         elif side=='outbound':
             if key=='direct':label='direct'
-            elif key=='proxy' or key.startswith('pin-'):label='vpn'
+            elif key=='proxy' or key.startswith(('pin-','live-')):label='vpn'
             else:continue
         else:continue
         idx=0 if flow=='downlink' else 1
@@ -1787,7 +1836,7 @@ def tick(child,data):
         sync()
         data['flush']=data['at']
 
-def switched(name):
+def switched(name,automatic=None):
     if not name:return
     path=P/'switches'
     log=read(path,{})
@@ -1795,7 +1844,7 @@ def switched(name):
     if old==name:return
     events=log.get('events',[])
     if old:
-        events.insert(0,[time.strftime('%Y-%m-%d %H:%M:%S'),old,name,os.getenv('BERYL_RESERVE')=='1'])
+        events.insert(0,[time.strftime('%Y-%m-%d %H:%M:%S'),old,name,os.getenv('BERYL_RESERVE')=='1' if automatic is None else automatic])
     write(path,dict(current=name,events=events[:100]))
 
 def report(client=''):
@@ -2135,6 +2184,132 @@ def load(url,parse):
     return entries
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_handover.py" <<'BERYL_FILE'
+"""One worker owns all live routing changes. Old handlers drain until restart."""
+import hashlib,json,time,os
+from beryl_devices import D,P,write,read
+import beryl_link as link,beryl_plus as plus
+QUEUE=D/'handover-job'
+STATE=D/'handover'
+registered=set()
+
+def queue(new,reason):
+    if not (D/'armed').exists() or not read(D/'status',{}).get('ready'):return False
+    if QUEUE.exists():raise RuntimeError()
+    job=dict(settings=new,reason=reason,start=time.monotonic())
+    write(STATE,dict(busy=True,target=new['server'],phase='queue'))
+    write(QUEUE,job)
+    return True
+
+def remap(routing,tag):
+    for rule in routing['rules']:
+        old=rule['outboundTag']
+        if old=='proxy' or old.startswith('live-'):rule['outboundTag']=tag
+        elif old=='health-out' or old.startswith('test-'):
+            rule['outboundTag']='health-out' if tag=='proxy' else 'test-'+tag[5:]
+
+def canonical(cfg):
+    out=cfg['outbounds']
+    remap(cfg['routing'],'proxy')
+    if not out[0]['tag'].startswith('live-'):return
+    first=dict(out[0],tag='proxy')
+    stream=first.get('streamSettings',{})
+    sock=stream.get('sockopt',{})
+    if sock.get('dialerProxy','').startswith('via-'):
+        first['streamSettings']=dict(stream,sockopt=dict(sock,dialerProxy='beryl-relay'))
+    cfg['outbounds']=[first]+[dict(o,tag='beryl-relay') if o['tag'].startswith('via-') else o for o in out[1:] if not o['tag'].startswith('test-')]
+    remap(cfg['routing'],'proxy')
+
+def add(b,out):
+    if out['tag'] in registered:return
+    if len(registered)>=96:raise RuntimeError('handler budget')
+    path=D/'handover-out.json'
+    try:
+        write(path,dict(outbounds=[out]))
+        b.rpc('ado',str(path))
+        registered.add(out['tag'])
+    finally:path.unlink(missing_ok=True)
+
+def switch(b,job,summary):
+    import beryl_health as h,beryl_catalog as c,beryl_via as via
+    new=job['settings']
+    name,target=new['current'],new['server']
+    url=new['profiles'][name]
+    items=c.read(url).get('entries')
+    if not items and name==b.setting('current'):items=h.load()
+    names=[e['name'] for e in items]
+    proxy=items[b.options(names)[target]]['proxy']
+    def phase(value):write(STATE,dict(busy=True,phase=value,target=target))
+    phase('probe')
+    ok=h.candidate(proxy,target,name)
+    link.record(name,target,dict(ok=ok))
+    if not ok:raise ValueError('preflight')
+    phase('route')
+    chain=[link.tune(o) for o in via.route(proxy,name,target)]
+    suffix=hashlib.sha256(json.dumps(chain,sort_keys=True).encode()).hexdigest()[:20]
+    main=dict(chain[0],tag='live-'+suffix)
+    relay=[]
+    if len(chain)>1:
+        relay=[dict(chain[1],tag='via-'+suffix)]
+        stream=main['streamSettings']
+        main['streamSettings']=dict(stream,sockopt=dict(stream['sockopt'],dialerProxy=relay[0]['tag']))
+        add(b,relay[0])
+    health=dict(main,tag='test-'+suffix)
+    add(b,main);add(b,health)
+    active=b.read('active.json')
+    old=active['routing']
+    routing=dict(old,rules=[dict(r) for r in old['rules']])
+    remap(routing,main['tag'])
+    keep=[o for o in active['outbounds'][1:] if o['tag'] not in ('health-out','beryl-relay') and not o['tag'].startswith(('test-','via-'))]
+    candidate=dict(active,routing=routing,outbounds=[main,*keep,*relay,health])
+    # Existing cross-profile device pins refer to the profile's server catalogue.
+    if name!=b.setting('current') and any(v.startswith('pin:') for v in b.devices.config().values()):
+        raise RuntimeError('pinned devices require restart')
+    changed=False
+    try:
+        if routing!=old:
+            changed=True
+            b.replace_rules(routing)
+        if not h.online(10809):raise RuntimeError('live check')
+        b.save('active.json',candidate)
+        write(P/'settings',new)
+    except Exception:
+        if changed:b.replace_rules(old)
+        b.save('active.json',active)
+        raise
+    title='Работает · '+target+' · '+summary.split(' · ',2)[-1]
+    b.status(title+' · маршрут переключён',names,True)
+    try:
+        h.store(items)
+        b.devices.switched(target,job['reason']!='manual')
+        canonical(candidate)
+        b.persist(names,title,candidate)
+    except Exception:plus.log('Смена маршрута · кэш обновится позже')
+    return target,names,title
+
+def handle(b,summary):
+    if not QUEUE.exists():return
+    lock=plus.guard('work.lock',False)
+    if not lock:return
+    with lock:
+        job=read(QUEUE,{})
+        start=time.monotonic()
+        result=None
+        try:
+            result=switch(b,job,summary)
+            plus.log('Переключение без перезапуска · '+result[0])
+            if job['reason']=='quality':write(D/'hold',time.monotonic()+(900 if link.config()['mobile'] else 600))
+            else:(D/'hold').unlink(missing_ok=True)
+            (D/'trend').unlink(missing_ok=True)
+        except Exception as exc:
+            plus.log('Переключение отклонено · '+type(exc).__name__)
+        finally:
+            write(STATE,dict(busy=False,ok=bool(result),target=job['settings']['server'],reason=job['reason'],
+                seconds=round(time.monotonic()-start,1),time=time.strftime('%H:%M:%S')))
+            QUEUE.unlink(missing_ok=True)
+        return result
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_health.py" <<'BERYL_FILE'
 """One bounded health round. No writes to settings or firewall here."""
 import subprocess as sp, socket, time, sys, json, os, hashlib
@@ -2172,19 +2347,21 @@ def online(port,reverse=False):
         except (OSError,sp.TimeoutExpired): pass
     return False
 
-def candidate(proxy,label=None,profile=None):
+def candidate(proxy,label=None,profile=None,extra=None):
     import beryl_via
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port=sock.getsockname()[1]
     cfg=dict(log={'loglevel':'none'},inbounds=[dict(listen='127.0.0.1',port=port,
              protocol='socks',settings={'auth':'noauth'})],outbounds=beryl_via.route(proxy,profile or b.setting("current"),label) if label else [proxy])
+    import beryl_link
+    cfg['outbounds']=[beryl_link.tune(o) for o in cfg['outbounds']]
     x=sp.Popen(['xray','run','-config','stdin:'],stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     try:
         x.stdin.write(json.dumps(cfg).encode())
         x.stdin.close()
         time.sleep(.8)
-        return x.poll()==None and online(port) and online(port,True) and x.poll()==None
+        return x.poll()==None and online(port) and online(port,True) and x.poll()==None and (extra is None or extra(port))
     finally:
         if x.poll()==None:
             x.terminate()
@@ -2207,14 +2384,25 @@ def roundtrip(request):
     if request.get('gate'):
         return {'wan':internet()}
     if online(10809):
+        import beryl_link as link
         preferred=request.get('probe')
+        if not preferred:
+            try:
+                new=link.degrade(request)
+                if new:return new
+            except Exception:pass
         if preferred:
             try:
                 import beryl_catalog as c
                 profile=request.get('home') or b.setting('current')
                 entries=load() if profile==b.setting('current') else c.read(c.config()['profiles'][profile])['entries']
                 idx=b.options([e['name'] for e in entries])[preferred]
-                return {'ok':True,'recovered':bool(candidate(entries[idx]['proxy'],preferred,profile))}
+                def stable(port):
+                    options=link.config()
+                    if not options['adaptive']:return True
+                    q=link.sample(port)
+                    return bool(q and not link.bad(q,options['mobile']))
+                return {'ok':True,'recovered':bool(candidate(entries[idx]['proxy'],preferred,profile,stable))}
             except Exception:return {'ok':True,'recovered':False}
         return {'ok':True}
     if not internet():return {'wan':False}
@@ -2230,10 +2418,12 @@ def roundtrip(request):
     cfg=c.config()
     profile=cfg['current']
     rows=plus.read(b.D/'quality',[])
+    import beryl_link
+    ranks={(x['profile'],x['name']):x['score'] for x in beryl_link.ranking()}
     pool=[]
     def add(owner,items,skip=None):
         opts=b.options([e['name'] for e in items])
-        order=sorted((n for n in opts if n!=skip),key=lambda n:(n in request['cool'],plus.score(rows,owner,n)))
+        order=sorted((n for n in opts if n!=skip),key=lambda n:(n in request['cool'],plus.score(rows,owner,n)-3*ranks.get((owner,n),50)))
         pool.extend((owner,n,items[opts[n]]['proxy']) for n in order)
     add(profile,entries,current)
     if plus.prefs()['cross']:
@@ -2344,6 +2534,194 @@ if __name__=='__main__':
     print(install())
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_link.py" <<'BERYL_FILE'
+"""Small daily rollups, path MTU and link-quality policy."""
+import gzip,hashlib,ipaddress,json,os,socket,struct,subprocess as sp,sys,time
+from pathlib import Path
+from beryl_devices import D,P,read,write,atomic
+from beryl_plus import guard
+
+DEFAULT=dict(mobile=False,adaptive=False,mtu=0)
+DAY=86400
+def config():return read(P/'link.json',DEFAULT)
+
+def validate(x):
+    if set(x)!=set(DEFAULT) or any(type(x[k])!=bool for k in ('mobile','adaptive')):raise ValueError()
+    if type(x['mtu'])!=int or not (x['mtu']==0 or 1280<=x['mtu']<=1500):raise ValueError()
+
+def tune(proxy,options=None):
+    opts=options or config()
+    mtu=opts['mtu'] or (1400 if opts['mobile'] else 0)
+    if proxy.get('protocol')!='vless':return proxy
+    stream=proxy.get('streamSettings',{})
+    sock=stream.get('sockopt',{})
+    if not mtu or sock.get('dialerProxy'):
+        if 'tcpMaxSeg' not in sock:return proxy
+        return dict(proxy,streamSettings=dict(stream,sockopt={k:v for k,v in sock.items() if k!='tcpMaxSeg'}))
+    return dict(proxy,streamSettings=dict(stream,sockopt=dict(sock,tcpMaxSeg=mtu-40)))
+
+def history(now):
+    rows=read(D/'rank',None)
+    if rows is None:
+        try:rows=json.loads(gzip.decompress((P/'rank.gz').read_bytes()))
+        except Exception:rows=[]
+    return [r for r in rows if now//DAY-29<=r[0]<=now//DAY]
+
+def flush(rows):
+    packed=gzip.compress(json.dumps(rows,separators=(',',':')).encode(),mtime=0)
+    path=P/'rank.gz'
+    if not path.exists() or packed!=path.read_bytes():atomic(path,packed)
+    write(D/'rank-sync',time.monotonic())
+
+def sync():
+    with guard('rank.lock'):
+        if (D/'rank').exists():flush(history(int(time.time())))
+
+def record(profile,name,result):
+    now=int(time.time())
+    if now<1700000000:return
+    with guard('rank.lock'):
+        rows=history(now)
+        k=[now//DAY,profile,name]
+        r=next((r for r in reversed(rows) if r[:3]==k),None)
+        if r is None:
+            r=k+[0]*9
+            rows.append(r)
+        r[3]+=1;r[4]+=int(result['ok'])
+        for index,field in [(5,'ms'),(7,'speed'),(9,'delay')]:
+            if result.get(field)!=None:
+                r[index]+=int(result[field]);r[index+1]+=1
+        r[11]=now
+        rows=rows[-3000:]
+        write(D/'rank',rows)
+        if time.monotonic()-read(D/'rank-sync',-4000)>3600:flush(rows)
+
+def ranking():
+    totals={}
+    for r in history(int(time.time())):
+        k=tuple(r[1:3])
+        v=totals.setdefault(k,[0]*9)
+        for i in range(8):v[i]+=r[3+i]
+        v[8]=max(v[8],r[11])
+    out=[]
+    for (profile,name),(cnt,ok,ping,pc,speed,sc,delay,dc,stamp) in totals.items():
+        ms=round(ping/pc) if pc else None
+        rate=round(speed/sc*8/1e6,2) if sc else None
+        latency=round(delay/dc) if dc else None
+        score=round(70*ok/cnt+15/(1+(ms if ms!=None else 200)/100)+15*min(1,(rate or 0)/5),1)
+        out.append(dict(profile=profile,name=name,count=cnt,success=round(ok*100/cnt,1),ms=ms,speed=rate,delay=latency,score=score,last=stamp))
+    return sorted(out,key=lambda r:-r['score'])
+
+def sample(port):
+    try:
+        r=sp.run(['curl','-q','-fsS','--noproxy','','--max-time','7','--proxy','socks5h://127.0.0.1:'+str(port),
+          '-w','%{time_starttransfer} %{speed_download} %{size_download}','-o','/dev/null',
+          'https://speed.cloudflare.com/__down?bytes=65536'],capture_output=True,timeout=9,check=True)
+        delay,speed,size=map(float,r.stdout.split())
+        if size==65536:return dict(ok=True,delay=round(delay*1000),speed=round(speed))
+    except Exception:pass
+    return None
+
+def bad(q,mobile):
+    return q['delay']>(2200 if mobile else 1200) or q['speed']<(32000 if mobile else 64000)
+
+def better(old,new,mobile):
+    return bool(new and not bad(new,mobile) and (new['delay']<old['delay']*.70 or new['speed']>old['speed']*1.5))
+
+def streak(prev,owner,now,q,mobile):
+    step=300 if mobile else 120
+    same=prev.get('owner')==owner and step*.9<=now-prev.get('time',0)<step*2.5
+    return dict(owner=owner,time=now,slow=((prev['slow'] if same else 0)+1 if q and bad(q,mobile) else 0),sample=q)
+
+def degrade(request):
+    opts=config()
+    if not opts['adaptive']:return
+    import beryl as b,beryl_health as h,beryl_catalog as c
+    cfg=c.config()
+    owner=[cfg['current'],request['current']]
+    now=time.monotonic()
+    p=D/'trend'
+    prev=read(p,{})
+    mobile=opts['mobile']
+    if prev.get('owner')==owner and now-prev['time']<(300 if mobile else 120):return
+    with_guard=guard('work.lock',False)
+    if not with_guard:return
+    with with_guard:
+        q=sample(10809)
+        state=streak(prev,owner,now,q,mobile)
+        write(p,state)
+        if not q:return
+        record(*owner,q)
+        if state['slow']<(4 if mobile else 3) or now<read(D/'hold',0) or cfg.get('preferred'):return
+        ranks={(v['profile'],v['name']):v['score'] for v in ranking()}
+        entries=h.load()
+        opts=b.options([e['name'] for e in entries])
+        for n in sorted([n for n in opts if n!=owner[1] and n not in request['cool']],key=lambda n:-ranks.get((owner[0],n),0))[:2]:
+            try:
+                def check(port):
+                    alt=sample(port)
+                    if alt:record(owner[0],n,alt)
+                    if not better(q,alt,mobile):return False
+                    return better(q,sample(port),mobile)
+                if h.candidate(entries[opts[n]]['proxy'],n,owner[0],check):
+                    return dict(switch=n,profile=owner[0],degraded=True)
+            except Exception:continue
+
+def echo(sock,ip,mtu,seq):
+    token=os.urandom(8)
+    packet=struct.pack('!BBHHH',8,0,0,os.getpid()&65535,seq)+token+bytes(mtu-36)
+    total=sum(struct.unpack('!%dH'%(len(packet)//2),packet))
+    while total>>16:total=(total&65535)+(total>>16)
+    packet=packet[:2]+struct.pack('!H',(~total)&65535)+packet[4:]
+    try:
+        sock.sendto(packet,(ip,0))
+        end=time.monotonic()+1
+        while time.monotonic()<end:
+            sock.settimeout(max(.01,end-time.monotonic()))
+            buf,peer=sock.recvfrom(2048)
+            offset=(buf[0]&15)*4
+            if peer[0]==ip and buf[offset:offset+1]==b'\0' and buf[offset+8:offset+16]==token:return True
+    except OSError:pass
+    return False
+
+def probe():
+    active=read(D/'active.json',{})['outbounds']
+    proxy=active[0]
+    relay=proxy.get('streamSettings',{}).get('sockopt',{}).get('dialerProxy')
+    if relay:proxy=next(x for x in active if x['tag']==relay)
+    host=proxy['settings'].get('vnext',[proxy['settings']])[0]['address']
+    addr=socket.gethostbyname(host)
+    if not ipaddress.IPv4Address(addr).is_global:raise ValueError()
+    with socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP) as s:
+        s.setsockopt(socket.IPPROTO_IP,10,2) # Linux IP_MTU_DISCOVER, IP_PMTUDISC_DO
+        for destination,kind in [(addr,'server'),('9.9.9.9','reference')]:
+            if not any(echo(s,destination,1280,i) for i in range(2)):continue
+            for size in (1500,1492,1460,1420,1400,1360,1320,1280):
+                if sum(echo(s,destination,size,i) for i in range(3))>=2:return size,kind
+    return 0,'unknown'
+
+def start():
+    lock=guard('mtu.lock',False)
+    if not lock:raise ValueError()
+    with lock:
+        write(D/'mtu',dict(running=True))
+        sp.Popen([sys.executable,'-B',__file__],pass_fds=(lock.fileno(),),stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True)
+
+def state():
+    import beryl_catalog as c
+    profiles=read(P/'settings',{}).get('profiles',{})
+    return dict(options=config(),rows=[r for r in ranking() if r['profile'] in profiles][:80],
+        mtu=read(D/'mtu',{}),trend=read(D/'trend',{}),switch=read(D/'handover',{}))
+
+if __name__=='__main__':
+    try:
+        import beryl_catalog as c
+        cfg=c.config()
+        size,kind=probe()
+        write(D/'mtu',dict(size=size,kind=kind,server=cfg['server'],profile=cfg['current']))
+    except Exception:write(D/'mtu',dict(size=0))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_luci.py" <<'BERYL_FILE'
 """Find a local LuCI login page without credentials or redirects."""
 import ipaddress,subprocess,sys
@@ -2407,6 +2785,8 @@ def schedule():
     write(P/'checked',day)
 
 def measure(profile,name,result):
+    import beryl_link
+    beryl_link.record(profile,name,result)
     with guard('quality.lock'):
         p=D/'quality'
         now=int(time.time())
@@ -2456,13 +2836,22 @@ def state():
     h=dev.history()
     import beryl_features
     import beryl_safety
-    return dict(safety=beryl_safety.report(),features=beryl_features.state(),startup=startup(),platform=platform_info(),prefs=prefs(),via=read(P/'via.json',{}),events=sorted(rows,reverse=True)[:50],
+    import beryl_link
+    return dict(link=beryl_link.state(),safety=beryl_safety.report(),features=beryl_features.state(),startup=startup(),platform=platform_info(),prefs=prefs(),via=read(P/'via.json',{}),events=sorted(rows,reverse=True)[:50],
         cpu=round(100*(1-(idle-b)/(total-a))) if total>a else None,temp=temp,
         ram=round(100*(1-mem['MemAvailable']/mem['MemTotal'])),clients=sum(d['online'] for d in dev.discover().values()),
         series=h.get('series',[]) if 0<=time.monotonic()-h.get('at',-60)<18 else [])
 
 def action(op,x):
-    if op=='groups':
+    if op=='link':
+        import beryl_link
+        beryl_link.validate(x)
+        write(P/'link.json',x)
+        (D/'trend').unlink(missing_ok=True)
+    elif op=='mtu':
+        import beryl_link
+        beryl_link.start()
+    elif op=='groups':
         import beryl_features
         beryl_features.save_groups(x)
     elif op in ('agh','agh_reset'):
@@ -2692,7 +3081,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.26.0-r1'
+VERSION='1.27.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -3548,6 +3937,9 @@ def main():
     except Exception:
         data['error']='Не удалось проверить подписки. Повторите проверку.'
     finally:
+        import beryl_link
+        try:beryl_link.sync()
+        except OSError:pass
         data.update(running=False,time=time.strftime('%d.%m %H:%M'))
         b.save('probe',data)
 
@@ -3561,8 +3953,45 @@ cat > "$W/luci/usr/libexec/beryl_ts.py" <<'BERYL_FILE'
 import fcntl, json, os, re, subprocess as sp, sys, time
 from pathlib import Path
 
-INIT='/etc/init.d/tailscale'
-CLI=['/usr/sbin/tailscale']
+def executable(*names):
+    return next((x for x in names if os.access(x,os.X_OK)),names[0])
+
+INIT=executable('/etc/init.d/tailscale','/etc/init.d/tailscaled')
+CLI=[executable('/usr/sbin/tailscale','/usr/bin/tailscale','/usr/local/bin/tailscale')]
+
+def sockets():
+    paths=[]
+    for f in Path('/proc').glob('[0-9]*/comm'):
+        try:
+            if f.read_text().strip()!='tailscaled' or f.stat().st_uid!=0:continue
+            args=(f.parent/'cmdline').read_bytes().decode().split('\0')
+            for i,arg in enumerate(args):
+                if arg in ('--socket','-socket'):paths.append(args[i+1])
+                elif arg.startswith(('--socket=','-socket=')):paths.append(arg.split('=',1)[1])
+        except (OSError,ValueError,IndexError):pass
+    paths+=['/var/run/tailscale/tailscaled.sock','/var/run/tailscaled.sock','/run/tailscale/tailscaled.sock','/tmp/tailscaled.sock']
+    found=[]
+    for path in paths:
+        try:
+            f=Path(path)
+            if f.is_absolute() and f.is_socket() and f.stat().st_uid==0 and f.resolve() not in found:found.append(f.resolve())
+        except OSError:pass
+    return found
+
+def status_json():
+    # Probe the configured daemon first, then the CLI default. No state changes.
+    global CLI
+    for cmd in [[CLI[0],'--socket='+str(s)] for s in sockets()]+[[CLI[0]]]:
+        try:
+            try:raw=run(*cmd,'status','--json',timeout=5)
+            except sp.CalledProcessError as e:raw=e.stdout
+            data=json.loads(raw)
+            if not isinstance(data.get('BackendState'),str):continue
+            CLI=cmd
+            return data
+        except (sp.SubprocessError,OSError,ValueError,TypeError,AttributeError):continue
+    raise ValueError('status unavailable')
+
 DIR=Path('/tmp/beryl-vpn')
 ACTIONS=('status','connect','save','disconnect','logout','disable')
 
@@ -3570,14 +3999,17 @@ def run(*args,timeout=5):
     return sp.run(args,timeout=timeout,capture_output=True,check=True,text=True).stdout.strip()
 
 def read():
-    d=json.loads(run(*CLI,'status','--json',timeout=3))
-    prefs=json.loads(run(*CLI,'debug','prefs',timeout=3))
+    d=status_json()
+    try:
+        prefs=json.loads(run(*CLI,'debug','prefs',timeout=3))
+        if not isinstance(prefs,dict) or 'WantRunning' not in prefs:prefs={}
+    except (ValueError,OSError,sp.SubprocessError):prefs={}
     node=d.get('Self') or {}
     s=d.get('BackendState','Unknown')
     u=d.get('AuthURL') or ''
     login=u if s in ('NeedsLogin','Starting','NoState') and re.fullmatch(r'https://login\.tailscale\.com/a/[A-Za-z0-9_-]{1,256}',u) else ''
-    return dict(state=s,login=login,wanted=prefs.get('WantRunning') is True,
-                connected=node.get('Online'),ip=', '.join(d.get('TailscaleIPs') or []),
+    return dict(state=s,login=login,wanted=prefs.get('WantRunning',s=='Running') is True,prefsAvailable=bool(prefs),
+                connected=node.get('Online',s=='Running' and bool(d.get('TailscaleIPs'))),ip=', '.join(d.get('TailscaleIPs') or []),
                 name=prefs.get('Hostname') or '',dns=bool(prefs.get('CorpDNS')),
                 routes=bool(prefs.get('RouteAll')),shield=bool(prefs.get('ShieldsUp')),
                 online=sum(1 for peer in (d.get('Peer') or {}).values() if peer.get('Online')),
@@ -3600,7 +4032,7 @@ def manage(action,raw):
     os.umask(0o077)
     DIR.mkdir(mode=0o700,exist_ok=True)
     if action not in ACTIONS: return {'error':'invalid'}
-    if not all(Path(x).is_file() for x in (INIT,CLI[0])): return {'state':'Missing'}
+    if not Path(CLI[0]).is_file():return {'state':'Missing'}
     guard=lock()
     if action=='status':
         if guard: guard.close()
@@ -3608,12 +4040,16 @@ def manage(action,raw):
         try: result['message']=(DIR/'ts-message').read_text()
         except OSError: pass
         try: result['boot']=run('uci','-q','get','tailscale.settings.enabled')=='1' and sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)==0
-        except sp.SubprocessError: result['boot']=False
+        except (sp.SubprocessError,OSError):result['boot']=False
         result['history']=journal().get('events',[])
-        if Path('/var/run/tailscale/tailscaled.sock').exists():
-            try: result.update(read())
-            except Exception: result['state']='Unavailable'
-        elif result['boot']: result['state']='Unavailable'
+        try:
+            result.update(read())
+            result['managed']=Path(INIT).is_file()
+            if not result['prefsAvailable']:result['message']='Статус получен. Параметры недоступны, управляйте ими в GL.iNet.'
+        except Exception:
+            if result['boot'] or sockets():
+                result['state']='Unavailable'
+                result['message']='Нет ответа на status --json. Проверьте службу Tailscale в GL.iNet и повторите проверку.'
         return result
     if not guard: return {'error':'busy'}
     with guard:
@@ -3638,11 +4074,17 @@ def enable(flag):
     run('uci','set','tailscale.settings.enabled='+str(int(flag)))
     run('uci','commit','tailscale')
     run(INIT,'enable' if flag else 'disable')
-    if flag and not Path('/var/run/tailscale/tailscaled.sock').exists():
+    if flag and not sockets():
         run(INIT,'start',timeout=15)
     if not flag: run(INIT,'stop',timeout=15)
 
 def work(action,settings):
+    if action in ('save','logout','disconnect'):status_json()
+    if action=='save' and not read()['prefsAvailable']:raise RuntimeError()
+    if action=='connect':
+        try:existing=read()
+        except (OSError,ValueError,sp.SubprocessError):existing={}
+        if existing.get('state')=='Running':return
     if action in ('disconnect','logout','disable'):record(None,time.monotonic())
     if action=='disable':
         enable(False)
@@ -3692,7 +4134,7 @@ def problem():
     if sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)!=0:return None
     try:s=read()
     except (sp.SubprocessError,ValueError,OSError):return 'Служба не отвечает'
-    if not s['wanted'] or s['login']:return None
+    if not s.get('prefsAvailable',True) or not s['wanted'] or s['login']:return None
     if s['state'] in ('Starting','NoState'):return 'Подключение не завершилось'
     if s['state']=='Running':
         if s['connected'] is True:return ''
@@ -3804,6 +4246,12 @@ import subprocess,ssl,http.client,base64
 try:
  sys.path.insert(0,'/usr/libexec')
  sys.dont_write_bytecode=True
+ if sys.argv[2]=='apply':
+  args=json.load(sys.stdin)
+  if args.get('action')=='handover_status':
+   with open('/tmp/beryl-vpn/handover') as f:progress=json.load(f)
+   print(json.dumps({k:progress.get(k) for k in ('busy','ok','target')}))
+   sys.exit()
  import beryl_diag,beryl_probe,beryl_sites,beryl_update
  ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
  ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
@@ -3813,7 +4261,6 @@ try:
  if sys.argv[2]=='state':
   conn.request('GET','/state',headers=headers)
  else:
-  args=json.load(sys.stdin)
   if args.get('action','').startswith('plus_'):
    import beryl_plus
    print(json.dumps(beryl_plus.action(args['action'][5:],json.loads(args['sites']))))
@@ -3933,7 +4380,7 @@ return view.extend({
     [s.health,s.preferred?'Предпочтительный сервер · '+s.preferred:'',s.event].filter(Boolean).join(' · ');
    const groups=s.catalog||[{profile:s.current,names:s.countries||[]}];
    const available=groups.flatMap(g=>g.names.map(n=>[g.profile,n]));
-   show26(s);show25(s,groups);showStartup24(s);render23(s,groups,available);
+   show27(s);show26(s);show25(s,groups);showStartup24(s);render23(s,groups,available);
    const states={encrypted:'требуется шифрование',invalid:'ссылка отклонена',unsupported:'формат не поддерживается',unavailable:'ошибка загрузки'};
    const nested=groups.flatMap(g=>(g.nested||[]).map(x=>[g.profile,x.id,x.title,
     x.status==='ok'?'Серверов: '+x.count:'0 серверов · '+(states[x.status]||'нет данных')].filter(Boolean).join(' · ')));
@@ -3958,7 +4405,7 @@ return view.extend({
     if(nodes.options[i].text!==label)nodes.options[i].text=label;
    });
    if(!switching)nodes.value=JSON.stringify([s.current,s.country]);
-   nodes.disabled=switching||!available.length;
+   nodes.disabled=switching||!!s.plus?.link?.switch?.busy||!available.length;
    controls();
   }
   function controls(){
@@ -3998,7 +4445,23 @@ return view.extend({
     if(saved.error||!saved.catalog.some(g=>g.profile===profile&&g.names.includes(target)))throw Error();
     const result=await apply(profile,'pick',target,String(saved.interval),'');
     if(result.error)throw Error();
-    const current=await state();
+    let current;
+    if(result.queued){
+     const deadline=Date.now()+180000;
+     while(Date.now()<deadline){
+      await new Promise(resolve=>setTimeout(resolve,1800));
+      try{
+       const progress=await writeSites('handover_status','');
+       if(progress.busy)continue;
+       current=await state()
+      }catch(e){continue}
+      const sw=current?.plus?.link?.switch;
+      if(current?.error||!sw||sw.busy||sw.target!==target)continue;
+      if(sw.ok===false)break;
+      if(sw.ok&&current.country===target&&current.current===profile)break;
+     }
+     if(!current?.plus?.link?.switch?.ok||current.plus.link.switch.busy||current.country!==target)throw Error();
+    }else current=await state();
     if(current.error||current.current!==profile)throw Error();
     switching=false;
     update(current,true);
@@ -4258,8 +4721,9 @@ return view.extend({
     tsHistory.replaceChildren(...(rows.length?rows:[E('p',{},'Восстановлений пока нет.')]));
    }
    const visible={connect:!['Running','Missing','NeedsMachineAuth'].includes(s.state),save:s.state==='Running',disconnect:['Running','Starting','NeedsLogin','NeedsMachineAuth'].includes(s.state),logout:['Running','Stopped','NeedsMachineAuth'].includes(s.state),disable:s.boot||!['Disabled','Missing'].includes(s.state)};
+   if(s.prefsAvailable===false||s.managed===false)visible.save=false;
    for(const [k,b] of Object.entries(tsButtons)){b.style.display=visible[k]?'':'none';b.disabled=!!s.busy}
-   for(const el of [tsName,tsDns,tsRoutes,tsShield])el.disabled=!!s.busy||s.state==='Missing';
+   for(const el of [tsName,tsDns,tsRoutes,tsShield])el.disabled=!!s.busy||s.state==='Missing'||s.state==='Running'&&s.prefsAvailable===false;
    if(!s.login||!/^https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9_-]+$/.test(s.login)){tsHide();return}
    if(tsLink===s.login)return;
    tsHide();tsLink=s.login;
@@ -4684,10 +5148,47 @@ return view.extend({
     E('div',{style:columns23},Object.entries(f.tests).map(([k,v])=>E('div',{style:box23},[(v===null?'Отключено · ':v?'✓ ':'⚠ '),labels[k]]))));
    audit26.disabled=!s.enabled||f.checking;
   }
+  const mobile27=E('input',{type:'checkbox'}),adaptive27=E('input',{type:'checkbox'}),mtu27=E('input',{type:'number',min:1280,max:1500,placeholder:'Авто',style:'width:110px'});
+  const quality27=E('div'),ranks27=E('div'),feedback27=E('p'),mtuInfo27=E('p'),trend27=E('p'),route27=E('p',{'aria-live':'polite'});
+  let init27=false;
+  const probe27=btn23('Подобрать MTU',async()=>{await api23('mtu',{});update(await state(),false)});
+  const use27=btn23('Вставить результат',()=>{mtu27.value=last.plus.link.mtu.size});
+  const save27=btn23('Сохранить профиль',async()=>{
+   if(!mtu27.checkValidity())throw Error();
+   const x={mobile:mobile27.checked,adaptive:adaptive27.checked,mtu:Number(mtu27.value)};
+   await api23('link',x);feedback27.textContent='Сохранено. Новый размер сегмента применяется при следующем подключении. Для текущего сервера используйте «Ещё → Перезапустить VPN».';
+   init27=false;update(await state(),false)
+  });
+  quality27.append(E('h4',{},'Качество соединения'),
+   E('div',{style:box23},[
+    E('label',{style:'display:block'},[mobile27,' Профиль LTE/5G · более редкие замеры, повышенный порог задержки, MTU 1400 по умолчанию']),
+    E('label',{style:'display:block'},[adaptive27,' При устойчивом замедлении искать более быстрый сервер в текущей подписке']),
+    E('p',{},'Требуется авторезерв. Дополнительная загрузка 64 КиБ каждые 2 минуты или каждые 5 минут для LTE/5G, плюс проверки кандидатов.'),
+    trend27,E('div',{style:group},[E('span',{},'MTU для TCP через VPN'),mtu27,probe27,use27]),
+    E('p',{},'1280–1500 байт или пустое поле для штатного значения профиля. Настройки Wi-Fi и WAN не изменяются.'),mtuInfo27,save27,feedback27]),
+   E('details',{style:box23},[E('summary',{},'Рейтинг серверов за 30 дней'),E('p',{},'Нажмите «Проверить все серверы», чтобы пополнить рейтинг. Оценка учитывает успешность, пинг и скорость короткой загрузки.'),ranks27]));
+  function show27(s){
+   const f=s.plus?.link;if(!f)return;
+   if(!init27){
+    mobile27.checked=f.options.mobile;adaptive27.checked=f.options.adaptive;mtu27.value=f.options.mtu||'';init27=true
+   }
+   const a=f.switch||{},m=f.mtu||{},t=f.trend||{};
+   route27.textContent=a.busy?({queue:'Ожидание завершения фоновой задачи',probe:'Проверяем новый сервер',route:'Обновляем маршруты'}[a.phase]||'Подготовка')+' · '+a.target:
+    a.ok?a.time+' · '+a.target+' · без перезапуска Xray · '+a.seconds+' с':a.ok===false?'Переключение не подтверждено. Проверьте текущий маршрут.':'';
+   probe27.disabled=!!m.running||!s.enabled||!s.ready;
+   use27.disabled=!m.size||m.server!==s.country||m.profile!==s.current;
+   mtuInfo27.textContent=m.running?'Проверяем пакеты без фрагментации…':m.size?m.server+' · '+m.size+' байт · '+(m.kind==='server'?'подтверждено до сервера':'замер до Quad9, VPN-сервер не ответил на ICMP. Это ориентир для внешней сети.'):m.size===0?'Размер не подтверждён. Настройки оставлены без изменений.':'';
+   trend27.textContent=!f.options.adaptive?'':!s.auto?'Авторезерв выключен':t.sample?'Ответ HTTPS '+t.sample.delay+' мс · медленных замеров подряд '+t.slow:'Ожидание замера';
+   ranks27.replaceChildren(...f.rows.map((r,i)=>E('div',{style:'padding:9px 0;border-bottom:1px solid #8884'},[
+    E('strong',{},(i+1)+'. '+r.name+' · '+r.profile+' · '+r.score+'/100'),
+    E('div',{},['Замеров '+r.count,'Успешно '+r.success+'%',r.ms!=null?r.ms+' мс':'',r.speed!=null?r.speed+' Мбит/с':'',r.delay!=null?'HTTPS '+r.delay+' мс':''].filter(Boolean).join(' · '))
+   ])));
+   if(!f.rows.length)ranks27.textContent='Пока нет замеров';
+  }
   const pages=[
    ['Обзор',[ipBlock,summary,alert26,timeline24,dashboard,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
-   ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),starsBox,reserve23,subgroups,
-    E('p',{},'Выбор сервера сразу включает его подписку и запускает VPN. После названия указана подписка. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
+   ['Серверы',[row('Сервер',nodes),route27,E('div',{style:group},[test,info]),starsBox,reserve23,subgroups,quality27,
+    E('p',{},'Выбор запускает проверку нового сервера. При успешной подготовке клиент меняет маршрут. После названия указана подписка. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
     row('Авторезерв',E('div',{},[E('label',{},[automatic,' Переключаться после трёх сбоев при доступном интернете и возвращаться на выбранный сервер']),health]))]],
    ['Подписки',[quota,E('p',{},'Для подключения выберите сервер на вкладке «Серверы». Здесь можно выбрать подписку для редактирования или добавить новую.'),shortcut('Выбрать сервер',1),row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
    ['Маршрутизация',[E('p',{},'Белый список идёт напрямую. Остальной внешний трафик IPv4 сети br-lan проходит через VPN. Пересылка IPv6 заблокирована.'),siteSection,routes25,viaBox,agh25]],
@@ -4749,10 +5250,10 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.26.0-r1'
+logstep 'Начало установки 1.27.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
-for f in settings sites devices via.json preferences groups.json protection.json; do
+for f in settings sites devices via.json preferences groups.json protection.json link.json; do
  if [ -f "/etc/beryl/$f" ]; then sha256sum "/etc/beryl/$f" >>"$W/preserved"; fi
 done
 apk --no-network --allow-untrusted add "$W"/*.apk
