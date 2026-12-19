@@ -81,7 +81,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.1-r1
+pkgver = 1.17.2-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -95,7 +95,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.17.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1453,7 +1453,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.1-r1'
+VERSION='1.17.2-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2358,6 +2358,7 @@ return view.extend({
    show(save,dirty);
    save.textContent=last.enabled?'Сохранить и выключить VPN':'Сохранить без запуска';
    show(remove,!!profiles.value);
+   if(!last.enabled&&!dirty&&!profiles.value)toggleMore(false);
    show(more,last.enabled||dirty||!!profiles.value);
    start.disabled=save.disabled=!name.value.trim()||(!profiles.value&&!url.value.trim());
    refresh.disabled=/обновление подписки|фоновое обновление/.test(last.message||'');
@@ -2395,7 +2396,7 @@ return view.extend({
    return E('button',{type:'button',style:'font-size:13px;padding:4px 10px;min-height:30px;line-height:1.4',class:'btn cbi-button '+(action==='start'?'cbi-button-apply':''),click:ui.createHandlerFn(this,function(){
     if(action==='delete'&&!confirm('Удалить подписку «'+profiles.value+'»?'))return;
     if(action==='save'&&last.enabled&&!confirm('Сохранить настройки и выключить VPN?'))return;
-    more.open=false;
+    toggleMore(false);
     return apply(action==='delete'?profiles.value:name.value,action,nodes.value,String(interval.value),url.value).then(function(r){
      if(r.error)return ui.addNotification(null,E('p',{},'Проверьте настройки и доступность панели. Для обновления запустите VPN.'));
      return state().then(function(s){update(s,['start','save','delete'].includes(action))});
@@ -2427,9 +2428,15 @@ return view.extend({
    remove=button('Удалить подписку','delete');
   remove.style.color='#bd3939';
   const group='display:flex;gap:8px;align-items:center;flex-wrap:wrap';
-  const more=E('details',{style:'margin:0'},[
-   E('summary',{style:'cursor:pointer;padding:5px 8px;font-size:13px'},'Ещё'),
-   E('div',{style:group+';margin:6px 0'},[restart,save,remove])]);
+  const extra=E('div',{id:'beryl-extra-actions',style:group+';display:none;margin-top:8px'},[restart,save,remove]);
+  const more=E('button',{type:'button',class:'btn cbi-button','aria-controls':'beryl-extra-actions','aria-expanded':'false',
+   style:'font-size:13px;padding:4px 10px;min-height:30px;line-height:1.4;min-width:76px',
+   click:()=>toggleMore(more.getAttribute('aria-expanded')!=='true')},'Ещё ▾');
+  function toggleMore(open){
+   more.setAttribute('aria-expanded',String(open));
+   more.textContent=open?'Ещё ▴':'Ещё ▾';
+   extra.style.display=open?'flex':'none';
+  }
   const editSites=E('textarea',{rows:4,spellcheck:'false',autocapitalize:'none',autocomplete:'off',
    'aria-label':'Мои сайты без VPN',placeholder:'example.org\nмагазин.рф',style:'width:100%;max-width:42em;resize:vertical;line-height:1.55'});
   const siteNote=E('span',{'aria-live':'polite'});
@@ -2793,12 +2800,12 @@ return view.extend({
   ];
   const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
   const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
-  const vpnActions=E('div',{style:group+';border-top:1px solid #8885;padding-top:12px'},[start,stop,refresh,more]);
+  const vpnActions=E('div',{style:'border-top:1px solid #8885;padding-top:12px'},[E('div',{style:group},[start,stop,refresh,more]),extra]);
   function selectTab(index){
    tsActive=pages[index][0]==='Tailscale';
    active16=['Устройства','Статистика'].includes(pages[index][0])?pages[index][0]:'';
    if(active16)poll16();
-   vpnActions.style.display=tsActive||active16?'none':'flex';
+   vpnActions.style.display=tsActive||active16?'none':'block';
    if(tsActive)tsCall('status');else tsHide();
    panels.forEach((panel,i)=>{
     panel.style.display=i===index?'block':'none';
@@ -2840,7 +2847,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.1-r1'
+logstep 'Начало установки 1.17.2-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
