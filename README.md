@@ -4,7 +4,9 @@
 
 ## Полная установка Kolynchek VPN одной командой
 
-Подключите роутер к интернету и войдите по SSH как `root`. На OpenWrt 25 с `apk` выполните в терминале роутера одну строку.
+Подключите роутер к интернету и войдите по SSH как `root`. Для установки требуется OpenWrt 25 с `apk`.
+
+**Скопировать команду** — нажмите значок двух квадратов в правом верхнем углу блока, затем вставьте строку в терминал роутера и нажмите Enter.
 
 ```sh
 (f=$(mktemp /tmp/kolynchek.XXXXXX) || exit 1; trap 'rm -f "$f"' EXIT; wget -qO "$f" https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-openwrt25.sh && sh "$f")
