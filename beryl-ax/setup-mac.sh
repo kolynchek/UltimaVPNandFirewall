@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=bbe357f3e69792aa9d95c0cba6f469dd80b7850420bb3c6fad20653989396347
+sha=c58792569f6fc6483c2d29f287ebdb03424ed43a28b1dec0b3e4b826d03e53b5
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -229,15 +229,7 @@ if [ "$mode" != --build-only ]; then
   fi
  fi
  if [ "$compact" = 1 ]; then cudy_prepare; fi
- if [ "$with_ts" = 1 ] && ! command -v tailscale >/dev/null; then
-  if [ "$(df -k /overlay | awk 'END {print $4}')" -ge 49152 ]; then
-   apk update
-   apk add --simulate tailscale kmod-tun
-   apk add tailscale kmod-tun
-  else
-   echo 'Cudy: для Tailscale требуется 48 МиБ свободного места. Продолжаем без Tailscale.' >&2
-  fi
- fi
+
 fi
 command -v python3 >/dev/null || die 'Не найден Python 3.'
 W=$(mktemp -d)
@@ -249,7 +241,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.5.2-r1'
+version='2.5.3-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -294,7 +286,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.5.2-r1
+pkgver = 2.5.3-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -308,7 +300,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.5.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.5.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -4897,12 +4889,128 @@ def worker():
         except Exception:continue
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_ts_ram.py" <<'BERYL_FILE'
+"""Cudy Lite: signed OpenWrt feed into a private, volatile APK root."""
+import fcntl,os,re,shutil,stat,subprocess as sp,sys,tempfile,time
+from pathlib import Path
+BASE=Path('/tmp/kolynchek-ts')
+INIT=Path('/etc/init.d/beryl-ts-ram')
+STATE=Path('/etc/tailscale')
+CONFIG=Path('/etc/config/beryl_ts_ram')
+STANDARD=('/usr/sbin/tailscale','/usr/sbin/tailscaled','/usr/bin/tailscale','/usr/bin/tailscaled','/etc/init.d/tailscale','/etc/init.d/tailscaled')
+SERVICE="""#!/bin/sh /etc/rc.common
+START=98
+USE_PROCD=1
+start_service() {
+ [ "$(uci -q get beryl_ts_ram.settings.enabled)" = 1 ] || return 0
+ procd_open_instance
+ procd_set_param command /usr/bin/python3 -B /usr/libexec/beryl_ts_ram.py serve
+ procd_set_param env TS_DEBUG_FIREWALL_MODE=nftables TS_NO_LOGS_NO_SUPPORT=true TS_FORCE_NOISE_443=true GOMEMLIMIT=48MiB GOGC=55
+ procd_set_param respawn 3600 15 5
+ procd_close_instance
+}
+"""
+
+def require(flag,msg):
+    if not flag:raise RuntimeError(msg)
+
+def check():
+    require(os.getuid()==0 and Path('/tmp/sysinfo/board_name').read_text().strip()=='cudy,tr3000-v1','Только Cudy TR3000 v1')
+    require(not any(os.path.lexists(p) for p in STANDARD),'Найден штатный Tailscale. Замена отменена.')
+    for p in Path('/proc').glob('[0-9]*/comm'):
+        try:running=p.read_text().strip()=='tailscaled'
+        except OSError:continue
+        require(not running,'Tailscale уже запущен')
+    release=Path('/etc/openwrt_release').read_text()
+    m=re.search(r"^DISTRIB_RELEASE=['\x22]?(25\.12\.\d+)['\x22]?$",release,re.M)
+    require(m and 'aarch64_cortex-a53' in release,'Требуется стабильная OpenWrt 25.12.x aarch64_cortex-a53')
+    return m[1]
+
+def private(path):
+    path.mkdir(mode=0o700,exist_ok=True)
+    s=path.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'Небезопасный каталог '+str(path))
+    path.chmod(0o700)
+
+def fetch(release,base):
+    # APK verifies the signed repository index and its package digests.
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        root=Path(tmp)
+        for folder in ('etc/apk','lib/apk/db','var/cache/apk'):
+            (root/folder).mkdir(parents=True)
+        etc=root/'etc/apk'
+        shutil.copytree('/etc/apk/keys',etc/'keys')
+        (etc/'world').write_text('kmod-tun\nca-bundle\n')
+        (etc/'repositories').write_text('https://downloads.openwrt.org/releases/'+release+'/packages/aarch64_cortex-a53/packages/packages.adb\n')
+        entries=Path('/lib/apk/db/installed').read_bytes().split(b'\n\n')
+        keep=[x for x in entries if re.search(rb'^P:(ca-bundle|kernel|kmod-tun|libc|libgcc1)$',x,re.M)]
+        (root/'lib/apk/db/installed').write_bytes(b'\n\n'.join(keep)+b'\n\n')
+        sp.run(['apk','--root',tmp,'--arch','aarch64_cortex-a53','--no-cache','--no-scripts','add','tailscale'],timeout=150,check=True)
+        daemon=root/'usr/sbin/tailscaled'
+        cli=root/'usr/sbin/tailscale'
+        require(daemon.is_file() and not daemon.is_symlink() and cli.resolve()==daemon,'Неожиданный формат пакета Tailscale')
+        for cmd,arg in [(daemon,'--version'),(cli,'version')]:
+            sp.run([cmd,arg],timeout=10,check=True,stdout=sp.DEVNULL)
+        daemon.chmod(0o700)
+        daemon.replace(base/'tailscaled')
+        (base/'tailscale').unlink(missing_ok=True)
+        (base/'tailscale').symlink_to('tailscaled')
+
+def prepare(release):
+    private(BASE)
+    with (BASE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if not (BASE/'tailscale').is_file():
+            mem=next(int(s.split()[1]) for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemAvailable:'))
+            require(mem>=98304 and shutil.disk_usage('/tmp').free>=64*1024**2,'Нужно 96 МиБ доступной ОЗУ и 64 МиБ в /tmp')
+            fetch(release,BASE)
+
+def install():
+    release=check()
+    require(shutil.disk_usage('/overlay').free>=7*1024**2,'Нужно 7 МиБ свободной флеш с запасом на обновление')
+    if sp.run(['apk','info','-e','kmod-tun'],capture_output=True).returncode:
+        sp.run(['apk','--no-cache','add','kmod-tun'],check=True)
+    for _ in range(10):
+        if Path('/dev/net/tun').exists():break
+        time.sleep(.5)
+    require(Path('/dev/net/tun').exists(),'Проверьте kmod-tun и /dev/net/tun')
+    prepare(release)
+    private(STATE)
+    if not CONFIG.exists():CONFIG.write_text("config settings 'settings'\n option enabled '0'\n")
+    stage=INIT.with_suffix('.new')
+    stage.write_text(SERVICE)
+    stage.chmod(0o755)
+    stage.replace(INIT)
+    print('Tailscale в ОЗУ готов. Откройте LuCI → Kolynchek VPN → Tailscale → Подключить Tailscale.')
+
+def serve():
+    delay=15
+    while True:
+        try:
+            release=check()
+            private(STATE)
+            prepare(release)
+            os.execv(str(BASE/'tailscaled'),['tailscaled','--state='+str(STATE/'tailscaled.state'),'--port=41641'])
+        except Exception as exc:
+            print('Tailscale RAM:',type(exc).__name__,'retry',delay,file=sys.stderr,flush=True)
+            time.sleep(delay)
+            delay=min(delay*2,300)
+
+if __name__=='__main__':
+    os.umask(0o077)
+    if sys.argv[1:]==['serve']:serve()
+    elif sys.argv[1:]==['install']:
+        try:install()
+        except Exception as e:sys.exit('Cudy Tailscale: '+str(e))
+    else:sys.exit('install | serve')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 """Authenticated LuCI updates. Only signed releases from the project feed."""
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.5.2-r1'
+VERSION='2.5.3-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -5948,6 +6056,24 @@ def executable(*names):
 INIT=executable('/etc/init.d/tailscale','/etc/init.d/tailscaled')
 CLI=[executable('/usr/sbin/tailscale','/usr/bin/tailscale','/usr/local/bin/tailscale')]
 
+RAM_INIT='/etc/init.d/beryl-ts-ram'
+RAM_PATH=Path('/tmp/kolynchek-ts')
+def ram_mode():
+    global INIT,CLI
+    if not Path(RAM_INIT).is_file() or Path('/etc/init.d/tailscale').exists():return False
+    INIT=RAM_INIT
+    CLI=[str(RAM_PATH/'tailscale')]
+    return True
+
+def ram_ready():
+    try:
+        st=RAM_PATH.lstat()
+        return not RAM_PATH.is_symlink() and st.st_uid==0 and not st.st_mode&0o022 and (RAM_PATH/'tailscale').is_file()
+    except OSError:return False
+
+def section():
+    return 'beryl_ts_ram' if ram_mode() else 'tailscale'
+
 def sockets():
     paths=[]
     for f in Path('/proc').glob('[0-9]*/comm'):
@@ -5970,6 +6096,7 @@ def sockets():
 def status_json():
     # Probe the configured daemon first, then the CLI default. No state changes.
     global CLI
+    if ram_mode() and not ram_ready():raise ValueError('RAM download pending')
     for cmd in [[CLI[0],'--socket='+str(s)] for s in sockets()]+[[CLI[0]]]:
         try:
             try:raw=run(*cmd,'status','--json',timeout=5)
@@ -6021,16 +6148,24 @@ def manage(action,raw):
     os.umask(0o077)
     DIR.mkdir(mode=0o700,exist_ok=True)
     if action not in ACTIONS: return {'error':'invalid'}
-    if not Path(CLI[0]).is_file():return {'state':'Missing'}
+    ram=ram_mode()
+    if not ram and not Path(CLI[0]).is_file():
+        try:cudy=Path('/tmp/sysinfo/board_name').read_text().strip()=='cudy,tr3000-v1'
+        except OSError:cudy=False
+        return {'state':'Missing','message':'Для Cudy Lite выполните по SSH: python3 -B /usr/libexec/beryl_ts_ram.py install' if cudy else ''}
     guard=lock()
     if action=='status':
         if guard: guard.close()
-        result={'state':'Disabled','busy':not guard}
+        result={'state':'Disabled','busy':not guard,'ram':ram}
         try: result['message']=(DIR/'ts-message').read_text()
         except OSError: pass
-        try: result['boot']=run('uci','-q','get','tailscale.settings.enabled')=='1' and sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)==0
+        try: result['boot']=run('uci','-q','get',section()+'.settings.enabled')=='1' and sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)==0
         except (sp.SubprocessError,OSError):result['boot']=False
         result['history']=journal().get('events',[])
+        if ram and not ram_ready():
+            if result['boot']:
+                result.update(state='Preparing',message='Ожидаем интернет и загрузку Tailscale в ОЗУ. При ошибке служба повторит попытку.')
+            return result
         try:
             result.update(read())
             result['managed']=Path(INIT).is_file()
@@ -6059,9 +6194,10 @@ def manage(action,raw):
         return {'busy':True}
 
 def enable(flag):
-    if run('uci','changes','tailscale'): raise RuntimeError()
-    run('uci','set','tailscale.settings.enabled='+str(int(flag)))
-    run('uci','commit','tailscale')
+    section()
+    if run('uci','changes',section()): raise RuntimeError()
+    run('uci','set',section()+'.settings.enabled='+str(int(flag)))
+    run('uci','commit',section())
     run(INIT,'enable' if flag else 'disable')
     if flag and not sockets():
         run(INIT,'start',timeout=15)
@@ -6086,7 +6222,7 @@ def work(action,settings):
         run(*CLI,'set',*flags)
         return
     enable(True)
-    for _ in range(25):
+    for _ in range(180 if ram_mode() else 25):
         try:
             state=read()
             break
@@ -6118,8 +6254,9 @@ def save_history(data):
     write(HISTORY,data)
 
 def problem():
+    if ram_mode() and not ram_ready():return None
     if not all(Path(f).is_file() for f in (INIT,CLI[0])):return None
-    if run('uci','-q','get','tailscale.settings.enabled')!='1':return None
+    if run('uci','-q','get',section()+'.settings.enabled')!='1':return None
     if sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)!=0:return None
     try:s=read()
     except (sp.SubprocessError,ValueError,OSError):return 'Служба не отвечает'
@@ -17010,9 +17147,9 @@ return view.extend({
   let tsSignature='';
   function tsDraw(s){
    if(!tsActive)return;
-   const labels={Disabled:'Выключен',Missing:'Пакет Tailscale не установлен',NeedsLogin:'Требуется вход',NeedsMachineAuth:'Подтвердите устройство в консоли Tailscale',Running:'Подключён',Stopped:'Отключён',Starting:'Подключение…',NoState:'Запуск…',Unavailable:'Служба не отвечает'};
+   const labels={Preparing:'Загрузка в ОЗУ',Disabled:'Выключен',Missing:'Пакет Tailscale не установлен',NeedsLogin:'Требуется вход',NeedsMachineAuth:'Подтвердите устройство в консоли Tailscale',Running:'Подключён',Stopped:'Отключён',Starting:'Подключение…',NoState:'Запуск…',Unavailable:'Служба не отвечает'};
    if(s.state==='Running'&&s.connected===false)labels.Running='Нет связи с Tailscale';
-   tsTitle.textContent='Tailscale · '+(labels[s.state]||'Проверка…')+(s.busy?' · выполняется команда':'');
+   tsTitle.textContent=(s.ram?'Tailscale · Cudy RAM · ':'Tailscale · ')+(labels[s.state]||'Проверка…')+(s.busy?' · выполняется команда':'');
    tsDetail.textContent=[s.version,s.device,s.ip,s.state==='Running'?'Устройств онлайн: '+s.online:'',s.boot?'Автозапуск включён':'Автозапуск выключен'].filter(Boolean).join(' · ');
    if(!s.busy&&(!tsDirty||tsReload)&&s.name!==undefined){
     tsName.value=s.name;tsDns.checked=s.dns;tsRoutes.checked=s.routes;tsShield.checked=s.shield;tsDirty=false;tsReload=false;
@@ -17034,7 +17171,7 @@ return view.extend({
     });
     tsHistory.replaceChildren(...(rows.length?rows:[E('p',{},'Восстановлений пока нет.')]));
    }
-   const visible={connect:!['Running','Missing','NeedsMachineAuth'].includes(s.state),save:s.state==='Running',disconnect:['Running','Starting','NeedsLogin','NeedsMachineAuth'].includes(s.state),logout:['Running','Stopped','NeedsMachineAuth'].includes(s.state),disable:s.boot||!['Disabled','Missing'].includes(s.state)};
+   const visible={connect:!['Running','Missing','Preparing','NeedsMachineAuth'].includes(s.state),save:s.state==='Running',disconnect:['Running','Starting','NeedsLogin','NeedsMachineAuth'].includes(s.state),logout:['Running','Stopped','NeedsMachineAuth'].includes(s.state),disable:s.boot||!['Disabled','Missing'].includes(s.state)};
    if(s.prefsAvailable===false||s.managed===false)visible.save=false;
    for(const [k,b] of Object.entries(tsButtons)){b.style.display=visible[k]?'':'none';b.disabled=!!s.busy}
    for(const el of [tsName,tsDns,tsRoutes,tsShield])el.disabled=!!s.busy||s.state==='Missing'||s.state==='Running'&&s.prefsAvailable===false;
@@ -18214,7 +18351,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.5.2-r1'
+logstep 'Начало установки 2.5.3-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
@@ -18349,6 +18486,9 @@ if [ -f "$tsinit" ] && [ "$(sha256sum "$tsinit" | cut -d' ' -f1)" = c464c10c9ce4
   mv "$tsinit.173" "$tsinit"
   logstep 'Tailscale HTTPS 443 при следующем запуске'
  fi
+fi
+if [ "$with_ts" = 1 ] && ! command -v tailscale >/dev/null && [ ! -e /etc/init.d/beryl-ts-ram ]; then
+ python3 -B /usr/libexec/beryl_ts_ram.py install || echo 'Cudy: VPN установлен. Повторите python3 -B /usr/libexec/beryl_ts_ram.py install для Tailscale.' >&2
 fi
 logstep 'Установка завершена'
 echo 'Kolynchek VPN установлен. Автозапуск S99 включён.'
