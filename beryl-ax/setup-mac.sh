@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=ba778c690b111366cff4421fb1e6a771d53c0987f9d3c1c13b37d3ee34816397
+sha=cfcf53bc07b40bf0dedfd0fc5cae24b3c765fac7c841e48d38f0b4b96d8e697b
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -35,13 +35,15 @@ mode=install
 force=0
 compact=0
 with_ts=0
+with_nas=0
 for arg in "$@"; do
  case "$arg" in
+  --with-nas) with_nas=1 ;;
   --with-tailscale) with_ts=1 ;;
   --force) force=1 ;;
   --check|--verify|--build-only) mode=$arg ;;
   install) : ;;
-  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force] [--with-tailscale]'; exit 0 ;;
+  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force] [--with-tailscale] [--with-nas]'; exit 0 ;;
   *) die "Неизвестный параметр $arg" ;;
  esac
 done
@@ -61,7 +63,9 @@ case "$board" in
    25.12.*) case "${release#25.12.}" in ''|*[!0-9]*) die 'Cudy: требуется стабильная 25.12.x' ;; esac ;;
    *) die 'Cudy: требуется OpenWrt 25.12.x' ;;
   esac
-  compact=1 ;;
+  compact=1
+  echo 'Cudy Lite · NAS и Tailscale по запросу, существующие пакеты сохраняются'
+  ;;
  glinet,mt3000-snand|glinet,gl-mt3000|glinet,mt3000) model='Beryl AX (GL-MT3000)' ;;
  glinet,gl-mt3600be) model='Beryl 7 (GL-MT3600BE)' ;;
  *) model='OpenWrt'; compat 'Модель не проверена на совместимость' ;;
@@ -197,8 +201,11 @@ if [ "$mode" != --build-only ]; then
  fi
  echo "LAN $lan ($ip). Проверка пройдена."
  [ "$mode" != --check ] || exit 0
- deps='openssh-client openssh-keygen openssh-sftp-client python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ deps='python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
  if [ "$compact" = 1 ]; then deps=$(echo "$deps" | sed 's/xray-core dnscrypt-proxy2/xz/'); fi
+ if [ "$compact" != 1 ] || [ "$with_nas" = 1 ] || [ -s /etc/beryl/nas.json ]; then
+  deps="$deps openssh-client openssh-keygen openssh-sftp-client"
+ fi
  if [ "$pm" = opkg ] && [ ! -f /usr/share/zoneinfo/Europe/Moscow ]; then deps="$deps zoneinfo-europe"; fi
  missing=''
  for dep in $deps; do
@@ -237,7 +244,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.5.0-r1'
+version='2.5.1-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -282,7 +289,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.5.0-r1
+pkgver = 2.5.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -296,7 +303,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.5.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.5.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -323,6 +330,7 @@ USE_PROCD=1
 start_service() {
  for name in bootstrap doh; do
   procd_open_instance "$name"
+  procd_set_param env GOGC=55 GOMEMLIMIT=20MiB
   procd_set_param command /usr/sbin/dnscrypt-proxy -config "/usr/libexec/beryl-$name.toml"
   procd_set_param respawn 3600 10 0
   procd_close_instance
@@ -1024,6 +1032,15 @@ def save(name,obj):
     with os.fdopen(fd,'w') as f:
         json.dump(obj,f); f.flush(); os.fsync(f.fileno())
     os.replace(p,D/name)
+    if name=='active.json':dns_metadata(obj)
+
+def dns_metadata(cfg):
+    # Avoid loading the entire IP database into the DNS watchdog.
+    try:
+        st=(D/'active.json').stat()
+        import beryl_dns
+        save('dns-hosts',dict(stamp=[st.st_ino,st.st_mtime_ns],names=beryl_dns.names_for(cfg['outbounds'])))
+    except (OSError,ValueError,KeyError):pass
 def read(name): return json.loads((D/name).read_text())
 def fetch(u):
     v=urlsplit(u)
@@ -1112,26 +1129,25 @@ def whitelist():
         for s in lines(path):
             n=ipaddress.ip_network(s)
             if n.version!=4 or not n.is_global or n.is_multicast or n.prefixlen<16: raise ValueError('Invalid network')
-            nets.append((int(n.network_address),int(n.broadcast_address)))
-    merged=[]
-    for a,b in sorted(nets):
-        if merged and a<=merged[-1][1]+1:
-            merged[-1][1]=max(merged[-1][1],b)
-        else: merged.append([a,b])
-    del nets
-    def networks():
-        for a,b in merged:
-            yield from ipaddress.summarize_address_range(ipaddress.IPv4Address(a),ipaddress.IPv4Address(b))
-    ips=[]
-    count=0
-    for n in networks():
-        if n.prefixlen<16: raise ValueError()
-        ips.append(str(n))
-        count+=n.num_addresses
-    nets=ips
+            # A single packed integer per range, sorted in place.
+            nets.append((int(n.network_address)<<32)|int(n.broadcast_address))
+    ips=collapse(nets)
+    count=sum(1 << (32-int(s.rsplit('/',1)[1])) for s in ips)
+    if not (500<=len(domains)<=5000 and 70000<=len(ips)<=250000 and 150000<=count<=750000): raise ValueError('Whitelist bounds')
+    return {'domains':domains,'ip':ips,'addresses':count}
 
-    if not (500<=len(domains)<=5000 and 70000<=len(nets)<=250000 and 150000<=count<=750000): raise ValueError('Whitelist bounds')
-    return {'domains':domains,'ip':[str(n) for n in nets],'addresses':count}
+def collapse(nets):
+    nets.sort(reverse=True)
+    ips=[]
+    while nets:
+        a,b=divmod(nets.pop(),1<<32)
+        while nets and nets[-1]>>32<=b+1:
+            b=max(b,nets.pop()&0xffffffff)
+        for n in ipaddress.summarize_address_range(ipaddress.IPv4Address(a),ipaddress.IPv4Address(b)):
+            if n.prefixlen<16:raise ValueError()
+            ips.append(str(n))
+    return ips
+
 def config(db,server):
     return {'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':10808,'protocol':'socks','settings':{'udp':True}},{'listen':'127.0.0.1','port':12345,'protocol':'dokodemo-door','settings':{'network':'tcp,udp','followRedirect':True},'streamSettings':{'sockopt':{'tproxy':'tproxy'}},'sniffing':{'enabled':True,'destOverride':['http','tls','quic'],'routeOnly':True}}],'outbounds':[server['proxy'],{'tag':'direct','protocol':'freedom'},{'tag':'block','protocol':'blackhole'}],'routing':{'domainStrategy':'IPOnDemand','rules':[{'type':'field','domain':['domain:max.ru','domain:oneme.ru'],'outboundTag':'direct'},{'type':'field','domain':['full:'+d for d in db['domains']],'outboundTag':'direct'},{'type':'field','ip':db['ip'],'outboundTag':'direct'},{'type':'field','network':'tcp,udp','outboundTag':'proxy'}]}}
 import time, signal, gzip, hashlib
@@ -1277,7 +1293,7 @@ def main():
     signal.signal(signal.SIGTERM,stop)
     def run():
         devices.identify28('proxy',setting('current'),wanted)
-        return subprocess.Popen(['xray','run','-config',str(D/'active.json')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        return subprocess.Popen(['xray','run','-config',str(D/'active.json')],env=dict(os.environ,GOGC='55',GOMEMLIMIT='48MiB'),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     summary=''
     applied=None
     retry_sites=0
@@ -1375,6 +1391,7 @@ def main():
                     if group_key!=features.signature():save('group-status',dict(error=True))
                     if choices!=applied_devices: save('clients-state',dict(error=True))
                     if personal!=applied:save('sites-state',dict(error=True))
+                finally:current=updated=None
             if time.monotonic()>=due or refresh.exists():
                 import beryl_plus
                 guard=beryl_plus.guard('work.lock',False) if child else None
@@ -1453,6 +1470,7 @@ def main():
                         if not child:stage('xray')
                         phase='запуск Xray'
                         (D/'next.json').replace(D/'active.json')
+                        dns_metadata(cfg)
                         child=run()
                         time.sleep(2)
                         if child.poll() is not None:
@@ -1487,7 +1505,7 @@ def main():
                     due=time.monotonic()+60 if interval else float('inf')
                 finally:
                     if guard:guard.close()
-                    cfg=db=current=None
+                    cfg=db=current=entries=cached_entries=selected=None
                     import gc
                     gc.collect()
             time.sleep(2)
@@ -2347,11 +2365,23 @@ def txt(name,server='127.0.0.1'):
 _cache=None
 def hosts():
     global _cache
-    try:stamp=(D/'active.json').stat().st_mtime_ns
+    try:
+        st=(D/'active.json').stat()
+        stamp=[st.st_ino,st.st_mtime_ns]
     except OSError:return []
     if _cache and _cache[0]==stamp:return _cache[1]
+    try:
+        meta=json.loads((D/'dns-hosts').read_bytes())
+        if meta['stamp']==stamp and isinstance(meta['names'],list):
+            _cache=(stamp,meta['names'])
+            return _cache[1]
+    except (ValueError,OSError,KeyError,TypeError):pass
     try:out=json.loads((D/'active.json').read_bytes())['outbounds']
     except (ValueError,OSError,KeyError):return []
+    _cache=(stamp,names_for(out))
+    return _cache[1]
+
+def names_for(out):
     names=set()
     for o in out:
         s=o.get('settings',{})
@@ -2361,8 +2391,7 @@ def hosts():
             if not re.fullmatch(r'[a-z0-9.-]{1,253}',h):continue
             try:ipaddress.ip_address(h)
             except ValueError:names.add(h)
-    _cache=(stamp,sorted(names))
-    return _cache[1]
+    return sorted(names)
 
 def config(upstream,adguard=None):
     if adguard is None and upstream==VPN:
@@ -4194,6 +4223,31 @@ def platform():
     board=Path('/tmp/sysinfo/board_name').read_text().strip()
     release=next(x for x in Path('/etc/openwrt_release').read_text().splitlines() if x.startswith('DISTRIB_RELEASE=')).split('=',1)[1].strip("'\"")
     return dict(board=board,release=release,compatible=bool(supported(board,release) and shutil.which('opkg' if release.startswith('24.10.') else 'apk')))
+def memory(proc=Path('/proc'),bins=Path('/tmp/cudy-vpn-bin')):
+    try:
+        info={x.split(':')[0]:int(x.split()[1])*1024 for x in (proc/'meminfo').read_text().splitlines() if ':' in x}
+        total,available=info['MemTotal'],info['MemAvailable']
+    except (OSError,ValueError,KeyError,IndexError):return None
+    parts={}
+    scripts={b'/usr/libexec/beryl.py':'VPN',b'/usr/libexec/beryl-panel.py':'Панель',b'/usr/libexec/beryl_dns.py':'Политика DNS'}
+    for d in proc.glob('[0-9]*'):
+        try:
+            cmd=(d/'cmdline').read_bytes().split(b'\0')
+            name=cmd[0].split(b'/')[-1]
+            if name==b'xray' and b'run' in cmd and str(D/'active.json').encode() in cmd:key='Xray'
+            elif name==b'dnscrypt-proxy' and any(x.startswith(b'/usr/libexec/beryl-') for x in cmd):key='DNSCrypt'
+            elif name.startswith(b'python'):key=next((scripts[x] for x in cmd[:4] if x in scripts),None)
+            else:continue
+            if key:
+                value=next(int(s.split()[1]) for s in (d/'status').read_text().splitlines() if s.startswith('RssAnon:'))
+                parts[key]=parts.get(key,0)+value*1024
+        except (OSError,StopIteration,IndexError,ValueError):continue
+    tmp=0
+    for name in ('xray','dnscrypt-proxy'):
+        try:tmp+=(bins/name).stat().st_blocks*512
+        except OSError:pass
+    return dict(total=total,available=available,parts=parts,tmp=tmp,anon=sum(parts.values()))
+
 def report():
     fs=shutil.disk_usage('/overlay')
     chips=[]
@@ -4207,7 +4261,7 @@ def report():
     paths=[P,Path('/etc/kolynchek-update')]
     if Path('/usr/lib/cudy-vpn').is_dir():paths.append(Path('/usr/lib/cudy-vpn'))
     sizes={str(p):sum(f.stat().st_size for f in p.rglob('*') if f.is_file() and not f.is_symlink()) for p in paths}
-    return dict(total=fs.total,free=fs.free,used=fs.used,chips=chips,sizes=sizes,**platform())
+    return dict(memory=memory(),total=fs.total,free=fs.free,used=fs.used,chips=chips,sizes=sizes,**platform())
 def validate(c):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',c['host']):raise ValueError()
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}',c['user']):raise ValueError()
@@ -4675,10 +4729,10 @@ BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 """Authenticated LuCI updates. Only signed releases from the project feed."""
-import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
+import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.5.0-r1'
+VERSION='2.5.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4687,13 +4741,19 @@ CONF=Path('/etc/beryl')
 os.umask(0o077)
 
 def write(path,data):
+    if path in (ROOT/'current',ROOT/'previous') and Path('/usr/lib/cudy-vpn').is_dir():
+        data=gzip.compress(data,compresslevel=5,mtime=0)
     temp=path.with_suffix('.new')
     temp.write_bytes(data)
     temp.replace(path)
 
 def read(path):
-    try: return json.loads(path.read_bytes())
-    except (OSError,ValueError): return {}
+    try:
+        data=path.read_bytes()
+        if path in (ROOT/'current',ROOT/'previous') and data.startswith(b'\x1f\x8b'):
+            data=gzip.decompress(data)
+        return json.loads(data)
+    except (OSError,ValueError,EOFError,zlib.error): return {}
 
 def version(v):
     if not re.fullmatch(r'\d+\.\d+\.\d+-r\d+',v): raise ValueError()
@@ -4836,7 +4896,11 @@ def main(action):
             note('Установка не удалась. Прежняя версия восстановлена.')
         except Exception: note('Ошибка восстановления. Проверьте службу через SSH.')
         return
-    write(ROOT/'previous',json.dumps(current).encode())
+    if version(target['version'])<version('2.5.1-r1'):
+        # Earlier updaters only read plain JSON.
+        write(ROOT/'legacy',json.dumps(current).encode())
+        (ROOT/'legacy').replace(ROOT/'previous')
+    else:write(ROOT/'previous',json.dumps(current).encode())
 
     record('success '+target['version'])
     note('Установлена '+target['version']+'. Обновите страницу LuCI.')
@@ -4873,6 +4937,7 @@ def refresh():
             atomic(CACHE,target.read_bytes())
         else:os.utime(CACHE,None)
 def worker():
+    if Path('/usr/lib/cudy-vpn').is_dir() and not CACHE.exists():return
     while True:
         try:refresh()
         except Exception:pass
@@ -17518,7 +17583,15 @@ return view.extend({
      E('strong',{},'Флеш · занято '+percent+'% · свободно '+bytes16(x.free)),
      E('progress',{value:percent,max:100,style:'width:100%'}),
      E('p',{},percent>=90?'⚠ Мало свободного места':percent>=80?'Заполнение выше 80%':''),
-     ...(x.board==='cudy,tr3000-v1'?[E('p',{},'Cudy · компактная установка. Xray и DNSCrypt хранятся сжатыми и запускаются из ОЗУ. Для обновления оставьте минимум 6 МиБ флеш и 64 МиБ ОЗУ.'+(x.free<6291456?' Освободите место перед обновлением.':''))]:[]),
+     ...(x.memory?[E('strong',{},'ОЗУ · доступно '+bytes16(x.memory.available)+' из '+bytes16(x.memory.total)),
+      E('progress',{value:x.memory.total-x.memory.available,max:x.memory.total,style:'width:100%'}),
+      E('div',{},'Постоянные процессы VPN · анонимная память '+bytes16(x.memory.anon)),
+      E('small',{},Object.entries(x.memory.parts).map(([k,v])=>k+' '+bytes16(v)).join(' · ')),
+      E('p',{},'Доступная память включает освобождаемый кеш. Показатели процессов не включают файлы в /tmp.')]:[]),
+     ...(x.board==='cudy,tr3000-v1'?[E('strong',{},'Cudy Lite'),
+      E('p',{},'Распакованные Xray и DNSCrypt в ОЗУ · '+(x.memory?.tmp?bytes16(x.memory.tmp):'нет данных')),
+      E('p',{},'Для обновления нужно 6 МиБ свободной флеш и 64 МиБ доступной ОЗУ. Это порог проверки перед установкой.'),
+      E('p',{},x.free<6291456?'⚠ Недостаточно места во флеш':!x.memory?'Проверьте доступную ОЗУ':x.memory.available<67108864?'⚠ Недостаточно доступной ОЗУ':'Памяти для обновления достаточно')]:[]),
     ...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
      ...x.chips.map(u=>E('p',{},u.name+' · максимум стираний блока '+(u.max_ec??'—')+' · плохих блоков '+(u.bad_peb_count??'—')+' · резерв '+(u.reserved_for_bad??'—')+(u.ro_mode?' · Только чтение':''))),
      E('small',{},x.chips.length?'UBI показывает счётчики блоков. Оставшийся ресурс зависит от микросхемы.':'Прошивка не предоставляет счётчики UBI.'));
@@ -17527,7 +17600,7 @@ return view.extend({
     if(!init31)for(const k of Object.keys(nas31))if(r.nas[k]!=null)nas31[k].value=r.nas[k];
     init31=true;
     last31.textContent=[r.nas.daily?'Ежедневно в '+r.nas.hour+':00':'Расписание выключено',r.busy?'Отправка…':'',r.result.time,r.result.msg].filter(Boolean).join(' · ');
-    note31.textContent=(r.tools?'':'Нет клиента OpenSSH. ')+(op==='channel'?'Канал сохранён. Проверьте обновления.':op==='clean'?'Очистка выполнена.':'Канал · '+r.channel);
+    note31.textContent=(r.tools?'':x.board==='cudy,tr3000-v1'?'Для NAS установите с --with-nas. ':'Нет клиента OpenSSH. ')+(op==='channel'?'Канал сохранён. Проверьте обновления.':op==='clean'?'Очистка выполнена.':'Канал · '+r.channel);
    }catch(e){note31.textContent='Операция не подтверждена. Проверьте поля, ключи и доступность службы.'}
    finally{busy31=false;if(op==='upload'||op==='schedule')nas31.password.value=''}
   }
@@ -17969,7 +18042,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.5.0-r1'
+logstep 'Начало установки 2.5.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
