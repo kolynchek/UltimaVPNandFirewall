@@ -82,7 +82,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.18.0-r1
+pkgver = 1.18.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -96,7 +96,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.18.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.18.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1532,7 +1532,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 path=Path('/etc/beryl/sites')
-builtins=['domain:max.ru','domain:oneme.ru','domain:ozon.ru','domain:ozone.ru']
+builtins=['domain:max.ru','domain:oneme.ru','domain:ozon.ru','domain:ozone.ru','domain:wildberries.ru','domain:avito.ru']
 
 def normalize(text):
     if not isinstance(text,str) or len(text)>12000: raise ValueError('size')
@@ -1585,7 +1585,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.18.0-r1'
+VERSION='1.18.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1904,14 +1904,26 @@ def exits():
     return a[0]!=c[0],' · '.join(a)+' → '+' · '.join(c)
 
 def youtube_stream():
-    # Use only public, unencrypted media URLs advertised by the watch page.
     page=command('curl','-q','-fsS','-m','8',*youtube_proxy,'--max-filesize','5000000','https://www.youtube.com/watch?v=M7lc1UVf-VE')
-    for raw in re.findall(r'"url":"(https://[a-z0-9.-]+\.googlevideo\.com/videoplayback[^"]{1,8192})"',page):
-        url=json.loads('"'+raw+'"')
-        if not re.fullmatch(r'https://[a-z0-9.-]+\.googlevideo\.com/videoplayback\?[!-~]+',url) or 'video' not in url: continue
+    marker=re.search(r'ytInitialPlayerResponse\s*=\s*',page)
+    if not marker:return None,'Нет данных плеера YouTube'
+    player=json.JSONDecoder().raw_decode(page,marker.end())[0]
+    if player.get('playabilityStatus',{}).get('status')!='OK':
+        return None,'YouTube не разрешил воспроизведение тестового ролика'
+    streams=player.get('streamingData',{})
+    videos=[f for f in streams.get('formats',[])+streams.get('adaptiveFormats',[]) if f.get('mimeType','').startswith('video/')]
+    if not videos:return None,'Плеер не сообщил видеоформаты'
+    for f in videos:
+        url=f.get('url','')
+        if not re.fullmatch(r'https://[a-z0-9.-]+\.googlevideo\.com/videoplayback\?[!-~]{1,8192}',url):continue
         result=command('curl','-q','-sS','-m','8',*youtube_proxy,'--max-filesize','131072','-r','0-65535','-o','/dev/null','-w','%{http_code} %{content_type} %{size_download}',url)
         return result.startswith('206 video/') and result.endswith(' 65536'),result
-    return None,'Нет открытого видеопотока на странице. Проверьте воспроизведение в приложении.'
+    abr=streams.get('serverAbrStreamingUrl','')
+    match=re.fullmatch(r'https://([a-z0-9.-]+\.googlevideo\.com)/videoplayback\?[!-~]{1,8192}',abr)
+    if not match:return None,'Плеер не сообщил адрес видеосервера'
+    code=command('curl','-q','-sS','-m','7',*youtube_proxy,'-o','/dev/null','-w','%{http_code}','https://'+match[1]+'/generate_204')
+    if code!='204':return False,'Видеосервер YouTube · HTTP '+code
+    return 'partial',f'Плеер: {len(videos)} видеоформатов · видеосервер HTTP 204 · воспроизведение не подтверждено'
 
 def resolver():
     answers=doh.txt('on.quad9.net')
@@ -2048,7 +2060,22 @@ def custom(h):
 def verdict(code):
     return True if 200<=code<400 else None if code in (401,403,405,429,451,498) else False
 
+def marketplace(host):
+    rules=b.read('active.json')['routing']['rules']
+    domain='domain:'+host.removeprefix('www.')
+    if not any(r.get('outboundTag')=='direct' and domain in r.get('domain',[]) for r in rules):
+        return False,'Не найдено прямое правило для сайта'
+    code,msg=https('https://'+host+'/')
+    if code not in (403,429,439,498):return verdict(code),msg
+    # A restricted home page is never counted as a successful page load.
+    icon=sp.run(['curl','-q','-4sS','--noproxy','*','--max-time','6','--max-filesize','131072',
+                 '-w','%{http_code}','https://'+host+'/favicon.ico'],capture_output=True,timeout=8)
+    if icon.returncode or not icon.stdout.endswith(b'200') or not icon.stdout.startswith((b'\x00\x00\x01\x00',b'\x89PNG\r\n\x1a\n')):
+        return verdict(code),'Главная · '+msg+' · статический файл не подтверждён'
+    return 'partial',f'Напрямую · значок сайта HTTP 200 · главная HTTP {code}'
+
 def service(host,tunnel):
+    if not tunnel and host in ('www.wildberries.ru','www.avito.ru'):return marketplace(host)
     code,msg=https('https://'+host+('/report_mapping' if host=='redirector.googlevideo.com' else '/'),tunnel)
     return verdict(code),msg
 
@@ -2866,18 +2893,19 @@ return view.extend({
    history14=d.history||[];
    const a=history14[view14-1]||d,rows=a.rows||{},plan=a.plan||[],items=Object.values(rows);
    const count=items.filter(x=>x[0]===true).length,fail=items.filter(x=>x[0]===false).length;
+   const partial=items.filter(x=>x[0]==='partial').length;
    const modeName=x=>({quick:'Быстрая',full:'Полная',site:'Сайт'})[x.mode]||'';
    progress.textContent=a.error||(a.running?'Проверено '+items.length+' из '+(plan.length||'…'):!plan.length?'Выберите проверку':
-    [view14?'История':'',modeName(a),a.time,a.server,'Успешно '+count+'/'+plan.length,'Ошибок '+fail,'Замечаний '+(items.length-count-fail)].filter(Boolean).join(' · '));
+    [view14?'История':'',modeName(a),a.time,a.server,'Успешно '+count+'/'+plan.length,'Ошибок '+fail,partial?'Частично '+partial:'','Замечаний '+(items.length-count-fail-partial)].filter(Boolean).join(' · '));
    copy14.disabled=!plan.length||!!a.running;
-   const lines=['Kolynchek VPN · '+modeName(a)+' · '+(a.time||''),'Успешно '+count+'/'+plan.length+' · Ошибок '+fail];
+   const lines=['Kolynchek VPN · '+modeName(a)+' · '+(a.time||''),'Успешно '+count+'/'+plan.length+' · Ошибок '+fail+' · Частично '+partial+' · Замечаний '+(items.length-count-fail-partial)];
    const content=[];
    for(const g of new Set(plan.map(x=>x[0]))){
     content.push(E('h4',{style:'margin:18px 0 4px;font-weight:600'},g));lines.push(g);
     for(const [section,n] of plan){
      if(section!==g)continue;
-     const r=rows[n],v=r?r[1]:'Ожидание…',mark=!r?'':r[0]===null?'⚠ ':r[0]?'✅ ':'❌ ';
-     const hint=r&&r[0]!==true?advice14(n,v):'';
+     const r=rows[n],v=r?r[1]:'Ожидание…',mark=!r?'':r[0]==='partial'?'◐ Частично · ':r[0]===null?'⚠ ':r[0]?'✅ ':'❌ ';
+     const hint=r&&r[0]==='partial'?(n==='Видео YouTube'?'Проверьте воспроизведение в приложении.':'Сайт ограничил запрос роутера. Проверьте главную страницу в браузере.'):r&&r[0]!==true?advice14(n,v):'';
      lines.push(n+' '+mark+v.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,'[IP]')+' '+hint);
      content.push(E('div',{style:'display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap;padding:9px 0;border-bottom:1px solid #8884'},[
       E('strong',{},n),E('span',{},mark+v),...(hint?[E('small',{style:'width:100%'},hint)]:[])]));
@@ -3181,7 +3209,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.18.0-r1'
+logstep 'Начало установки 1.18.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
