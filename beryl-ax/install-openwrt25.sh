@@ -78,7 +78,7 @@ if [ "$mode" != --build-only ]; then
  fi
  echo "LAN $lan ($ip). Проверка пройдена."
  [ "$mode" != --check ] || exit 0
- deps='python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ deps='openssh-client openssh-keygen openssh-sftp-client python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
  missing=''
  for dep in $deps; do
   apk info -e "$dep" >/dev/null 2>&1 || missing="$missing $dep"
@@ -116,7 +116,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.30.0-r3
+pkgver = 1.31.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +130,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.30.0-r3.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.31.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -765,8 +765,8 @@ try:
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
 threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
-import beryl_telegram,beryl_vendor
-for work in (beryl_telegram.worker,beryl_vendor.worker):
+import beryl_telegram,beryl_vendor,beryl_storage
+for work in (beryl_telegram.worker,beryl_vendor.worker,beryl_storage.worker):
     threading.Thread(target=work,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
@@ -3238,6 +3238,127 @@ def merge(rules,names):
     raise ValueError('Missing service rule')
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_storage.py" <<'BERYL_FILE'
+"""Storage diagnostics and pinned SFTP backup."""
+import base64,datetime,json,os,re,shutil,subprocess as sp,sys,tempfile,time,secrets
+from pathlib import Path
+from beryl_devices import D,P,read,write
+from beryl_plus import guard
+import beryl_archive as archive
+os.umask(0o077)
+KEY=P/'nas-key'
+CFG=P/'nas.json'
+LOG=P/'nas-result'
+BOARDS={'glinet,mt3000-snand','glinet,gl-mt3000','glinet,mt3000','glinet,gl-mt3600be'}
+def supported(board,release):
+    return board in BOARDS and (bool(re.fullmatch(r'25\.12\.\d+',release)) or board=='glinet,gl-mt3600be' and release=='25.12-SNAPSHOT')
+def platform():
+    board=Path('/tmp/sysinfo/board_name').read_text().strip()
+    release=next(x for x in Path('/etc/openwrt_release').read_text().splitlines() if x.startswith('DISTRIB_RELEASE=')).split('=',1)[1].strip("'\"")
+    return dict(board=board,release=release,compatible=bool(supported(board,release) and shutil.which('apk')))
+def report():
+    fs=shutil.disk_usage('/overlay')
+    chips=[]
+    for p in Path('/sys/class/ubi').glob('ubi[0-9]*'):
+        if '_' in p.name:continue
+        row={'name':p.name}
+        for key in ('max_ec','bad_peb_count','reserved_for_bad','ro_mode'):
+            try:row[key]=int((p/key).read_text())
+            except (OSError,ValueError):pass
+        chips.append(row)
+    paths=[P,Path('/etc/kolynchek-update')]
+    sizes={str(p):sum(f.stat().st_size for f in p.rglob('*') if f.is_file() and not f.is_symlink()) for p in paths}
+    return dict(total=fs.total,free=fs.free,used=fs.used,chips=chips,sizes=sizes,**platform())
+def validate(c):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',c['host']):raise ValueError()
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}',c['user']):raise ValueError()
+    if type(c['port'])!=int or not 1<=c['port']<=65535:raise ValueError()
+    if not re.fullmatch(r'/[A-Za-z0-9_./-]{0,220}',c['folder']) or '..' in c['folder'].split('/'):raise ValueError()
+    if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{68}',c['key']):raise ValueError()
+    if not base64.b64decode(c['key'].split()[1],validate=True).startswith(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 '):raise ValueError()
+    if type(c['hour'])!=int or not 0<=c['hour']<=23 or type(c['daily'])!=bool:raise ValueError()
+    if not 12<=len(c['password'])<=256 or any(x in c['password'] for x in '\r\n\0'):raise ValueError()
+def generate():
+    if not KEY.exists():
+        sp.run(['ssh-keygen','-q','-t','ed25519','-N','','-C','Kolynchek','-f',str(KEY)],check=True,timeout=10,capture_output=True)
+def upload(c,data):
+    validate(c)
+    if not KEY.exists():raise ValueError()
+    name=time.strftime('Kolynchek-%Y%m%d-%H%M%S-')+secrets.token_hex(4)+'.kvpn'
+    with tempfile.TemporaryDirectory(dir=D) as tmp:
+        f=Path(tmp)
+        blob=archive.pack(data,c['password'])
+        if archive.unpack(blob,c['password'])!=data:raise ValueError()
+        (f/'backup').write_text(blob)
+        (f/'hosts').write_text('kol-nas '+c['key']+'\n')
+        args=['sftp','-F','/dev/null','-b','-','-P',str(c['port']),'-i',str(KEY)]
+        for opt in ('HostKeyAlias=kol-nas','UserKnownHostsFile='+str(f/'hosts'),'GlobalKnownHostsFile=/dev/null','StrictHostKeyChecking=yes','UpdateHostKeys=no','IdentitiesOnly=yes','IdentityAgent=none','BatchMode=yes','ConnectTimeout=10','HostKeyAlgorithms=ssh-ed25519','PasswordAuthentication=no'):
+            args+=['-o',opt]
+        args+=[c['user']+'@'+c['host']]
+        steps=f"cd {c['folder']}\nput backup {name}.part\nget {name}.part verify\n"
+        def run(script):
+            sp.run(args,cwd=tmp,input=script.encode(),capture_output=True,timeout=75,check=True)
+        run(steps)
+        if (f/'verify').read_text()!=blob:raise ValueError()
+        run(f"cd {c['folder']}\nrename {name}.part {name}\n")
+        return name
+def execute(c):
+    try:
+        msg='Проверена копия '+upload(c,archive.snapshot())
+    except Exception:msg='Ошибка копии. Проверьте ключи, путь, права и доступность NAS.'
+    write(LOG,dict(time=time.strftime('%Y-%m-%d %H:%M'),msg=msg))
+def worker():
+    while True:
+        time.sleep(60)
+        try:
+            c=read(CFG,{})
+            if c.get('daily') and time.localtime().tm_hour==c['hour'] and time.time()>1700000000:
+                with guard('nas.lock'):
+                    today=time.strftime('%Y-%m-%d')
+                    if c!=read(CFG,{}) or read(P/'nas-day','')==today:continue
+                    execute(c)
+                    write(P/'nas-day',today)
+        except Exception:pass
+def action(op,x):
+    import beryl_update as u
+    if op=='channel':
+        if x not in ('stable','beta'):raise ValueError()
+        lock=u.lock()
+        if not lock:raise RuntimeError()
+        with lock:
+            write(P/'channel',x)
+            for path in (u.RAM/'release',u.RAM/'status',P/'tg-version') :path.unlink(missing_ok=True)
+    if op=='clean':
+        files={'logs':[D/'journal',D/'diag-history',u.RAM/'updater.log'],'history':[P/'switches',P/'ts-history.json'],'transfer':[D/'transfer'],'cache':[Path('/etc/kolynchek-oui.gz')]}
+        with guard('transfer.lock'),guard('journal.lock'):
+            for path in files[x]:path.unlink(missing_ok=True)
+    lock=guard('nas.lock',False)
+    if op in ('key','upload','schedule','disable'):
+        if not lock:raise RuntimeError()
+        with lock:
+            if op=='key':generate()
+            elif op=='disable':CFG.unlink(missing_ok=True)
+            else:
+                x['key']=' '.join(x['key'].split()[:2])
+                validate(x)
+                if not KEY.exists():raise ValueError()
+                if op=='schedule':
+                    if not x['daily']:raise ValueError()
+                    write(CFG,x)
+                else:
+                    proc=sp.Popen([sys.executable,'-B',__file__],stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True,pass_fds=(lock.fileno(),))
+                    with proc.stdin:proc.stdin.write(json.dumps(x).encode())
+                    return dict(started=True)
+        lock=guard('nas.lock',False)
+    busy=not lock
+    if lock:lock.close()
+    c=read(CFG,{})
+    c.pop('password',None)
+    pub=KEY.with_suffix('.pub')
+    return dict(storage=report(),channel=u.channel(),busy=busy,nas=c,public=pub.read_text().strip() if pub.exists() else '',result=read(LOG,{}),tools=bool(shutil.which('ssh-keygen') and shutil.which('sftp')))
+if __name__=='__main__':execute(json.load(sys.stdin))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_telegram.py" <<'BERYL_FILE'
 """Outbound-only Telegram notifications. Never log HTTP bodies or request paths."""
 import json,re,time,http.client,ssl
@@ -3418,7 +3539,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.30.0-r3'
+VERSION='1.31.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -3442,6 +3563,9 @@ def version(v):
 def run(*cmd,timeout=25):
     return sp.run(cmd,check=True,capture_output=True,timeout=timeout).stdout
 
+def channel():
+    return 'beta' if read(CONF/'channel')=='beta' else 'stable'
+
 def verify(data):
     v=data['version']
     version(v)
@@ -3451,6 +3575,10 @@ def verify(data):
         d=Path(folder)
         (d/'message').write_bytes(message)
         (d/'sig').write_bytes(base64.b64decode(data['signature'],validate=True))
+        run('openssl','pkeyutl','-verify','-pubin','-inkey',KEY,'-rawin','-in',d/'message','-sigfile',d/'sig')
+        if data.get('channel')!=channel():raise ValueError()
+        (d/'message').write_bytes(channel().encode()+b' '+message)
+        (d/'sig').write_bytes(base64.b64decode(data['channel_signature'],validate=True))
         run('openssl','pkeyutl','-verify','-pubin','-inkey',KEY,'-rawin','-in',d/'message','-sigfile',d/'sig')
     return payload
 
@@ -3501,7 +3629,7 @@ def record(event):
 def install(script,v,enabled):
     record('start '+v)
     write(RAM/'install.sh',script)
-    run('sh',RAM/'install.sh',*(() if sys.argv[-1]=='daily' and v!=VERSION else ('--force',)),timeout=300)
+    run('sh',RAM/'install.sh',timeout=300)
     for _ in range(45):
         try:
             state=json.loads(run('ubus','call','beryl','state',timeout=7))
@@ -3520,7 +3648,7 @@ def main(action):
             if version(read(RAM/'release')['version'])>version(VERSION):main('install')
         return
     if action=='check':
-        raw=run('curl','-q','-fsS','--max-time','35','--max-filesize','1000000',FEED,timeout=40)
+        raw=run('curl','-q','-fsS','--max-time','35','--max-filesize','2000000',FEED if channel()=='stable' else FEED.replace('release.json','release-beta.json'),timeout=40)
         data=json.loads(raw)
         verify(data)
         write(RAM/'release',raw)
@@ -3532,6 +3660,12 @@ def main(action):
     target=read(RAM/'release' if action=='install' else ROOT/'previous')
     script=verify(target) if action=='install' else local(target)
     if action=='install' and version(target['version'])<=version(VERSION): raise ValueError()
+    from beryl_storage import platform
+    if not platform()['compatible']:
+        note('Несовместимая плата или прошивка. Установка остановлена.')
+        return
+    write(RAM/'check.sh',script)
+    run('sh',RAM/'check.sh','--check',timeout=40)
     current=read(ROOT/'current')
     old=local(current)
     if current['version']!=VERSION: raise ValueError()
@@ -4641,6 +4775,11 @@ try:
  sys.dont_write_bytecode=True
  if sys.argv[2]=='apply':
   args=json.load(sys.stdin)
+  if args.get('action')=='storage':
+   import beryl_storage
+   obj=json.loads(args['sites'])
+   print(json.dumps(beryl_storage.action(obj['op'],obj.get('data'))))
+   sys.exit()
   if args.get('action') in ('tg_lookup','tg_status','tg_save','tg_test','tg_off','tg_forget'):
    import beryl_telegram
    print(json.dumps(beryl_telegram.manage(args['action'][3:],json.loads(args.get('sites') or '{}'))))
@@ -16117,6 +16256,63 @@ return view.extend({
    E('p',{},[E('label',{},[tg30.enabled,' Отправлять уведомления'])]),msg30,
    E('div',{style:group},[['save','Сохранить Telegram'],['test','Отправить тест'],['status','Обновить статус'],['off','Отключить отправку'],['forget','Удалить токен']].map(([key,title])=>btn14(title,()=>tgCall30(key)))),
    E('small',{},'Для теста включите отправку и сохраните параметры. При работающем VPN бот использует туннель. Изменение настроек очищает очередь. Токен хранится на роутере и не входит в экспорт.'));
+  const out31=E('div'),note31=E('p',{'aria-live':'polite'}),key31=E('textarea',{readonly:true,rows:3,style:'width:100%'}),last31=E('p');
+  const channel31=pick29('Канал обновлений',[['stable','Stable'],['beta','Beta']]);
+  const clean31=pick29('Очистка данных',[['logs','Журнал и история диагностики'],['transfer','Временная копия экспорта или импорта'],['history','История переключений и восстановления Tailscale']]);
+  const fields31={host:'Адрес NAS',port:'Порт SFTP',user:'Пользователь NAS',folder:'Каталог на NAS',key:'Публичный ключ сервера NAS',password:'Пароль шифрования копии',hour:'Час ежедневной копии'};
+  const nas31={};
+  for(const [k,v] of Object.entries(fields31))nas31[k]=E('input',{'aria-label':v,type:k==='password'?'password':['port','hour'].includes(k)?'number':'text',autocomplete:'off',style:'width:100%;max-width:460px',placeholder:({key:'ssh-ed25519 AAAA…',password:'Не менее 12 символов',folder:'/backups'})[k]||''});
+  nas31.port.value='22';nas31.hour.value='3';
+  let init31=false,busy31=false;
+  async function storage31(op){
+   if(busy31)return;
+   let data;
+   if(op==='clean'){
+    if(!confirm('Удалить данные без возможности отмены? '+clean31.selectedOptions[0].text))return;
+    data=clean31.value;
+   }
+   if(op==='channel')data=channel31.value;
+   if(op==='upload'||op==='schedule'){
+    data={daily:op==='schedule'};
+    for(const [k,input] of Object.entries(nas31))data[k]=input.type==='number'?Number(input.value):k==='password'?input.value:input.value.trim();
+    if(data.password.length<12){note31.textContent='Пароль копии должен содержать минимум 12 символов.';return}
+    if(!confirm(data.daily?'Сохранить параметры и пароль на роутере для ежедневной отправки?':'Отправить зашифрованную копию настроек на указанный NAS?'))return;
+   }
+   busy31=true;note31.textContent='Проверка…';
+   try{
+    const r=await writeSites('storage',JSON.stringify({op,data}));
+    if(r.started){note31.textContent='Отправка началась. Проверьте результат кнопкой обновления.';return}
+    if(!r.storage)throw Error();
+    const x=r.storage;
+    const percent=Math.round(x.used*100/(x.used+x.free));
+    out31.replaceChildren(E('p',{},[x.board,'OpenWrt '+x.release,x.compatible?'Совместимо':'Установка заблокирована'].join(' · ')),
+     E('strong',{},'Флеш · занято '+percent+'% · свободно '+bytes16(x.free)),
+     E('progress',{value:percent,max:100,style:'width:100%'}),
+     E('p',{},percent>=90?'⚠ Мало свободного места':percent>=80?'Заполнение выше 80%':''),
+     ...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
+     ...x.chips.map(u=>E('p',{},u.name+' · максимум стираний блока '+(u.max_ec??'—')+' · плохих блоков '+(u.bad_peb_count??'—')+' · резерв '+(u.reserved_for_bad??'—')+(u.ro_mode?' · Только чтение':''))),
+     E('small',{},x.chips.length?'UBI показывает счётчики блоков. Оставшийся ресурс зависит от микросхемы.':'Прошивка не предоставляет счётчики UBI.'));
+    key31.value=r.public||'';
+    if(!init31||op==='channel')channel31.value=r.channel;
+    if(!init31)for(const k of Object.keys(nas31))if(r.nas[k]!=null)nas31[k].value=r.nas[k];
+    init31=true;
+    last31.textContent=[r.nas.daily?'Ежедневно в '+r.nas.hour+':00':'Расписание выключено',r.busy?'Отправка…':'',r.result.time,r.result.msg].filter(Boolean).join(' · ');
+    note31.textContent=(r.tools?'':'Нет клиента OpenSSH. ')+(op==='channel'?'Канал сохранён. Проверьте обновления.':op==='clean'?'Очистка выполнена.':'Канал · '+r.channel);
+   }catch(e){note31.textContent='Операция не подтверждена. Проверьте поля, ключи и доступность службы.'}
+   finally{busy31=false;if(op==='upload'||op==='schedule')nas31.password.value=''}
+  }
+  const action31=(text,op)=>btn14(text,()=>storage31(op));
+  const box31=E('div',{style:box23},[E('h3',{},'Хранилище и совместимость'),out31,note31,
+   E('div',{style:group},[channel31,action31('Сохранить канал','channel'),action31('Обновить показатели','status')]),
+   E('small',{},'Beta содержит предварительные выпуски. Автообновление использует выбранный канал.'),
+   E('div',{style:group},[clean31,action31('Очистить выбранное','clean')])]);
+  const server31=E('details',{style:box23},[E('summary',{},'Зашифрованные копии на NAS · SFTP'),last31,
+   E('p',{},'Создайте ключ роутера и добавьте его публичную часть в authorized_keys отдельной учётной записи NAS. Получите публичный ключ хоста Ed25519 у администратора NAS.'),
+   action31('Создать ключ роутера','key'),key31,
+   ...Object.entries(fields31).map(([k,v])=>row(v,nas31[k])),
+   E('p',{},'Для разовой копии пароль не сохраняется. Расписание хранит пароль на роутере для root. Храните отдельную копию пароля. Подготовьте пустой каталог с правами записи, чтения и переименования.'),
+   E('div',{style:group},[action31('Отправить копию','upload'),action31('Сохранить расписание NAS','schedule'),action31('Отключить расписание NAS','disable'),action31('Обновить результат','status')]),
+   E('p',{},'Для восстановления скачайте .kvpn с NAS, выберите файл в разделе «Резервная копия» и проверьте его перед импортом.')]);
   const pages=[
    ['Обзор',[ipBlock,summary,alert26,timeline24,dashboard,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[filters29,row('Сервер',nodes),route27,E('div',{style:group},[test,info]),starsBox,reserve23,subgroups,quality27,
@@ -16128,12 +16324,13 @@ return view.extend({
    ['Устройства',[devicesBox,E('small',{},'Для устройств без имени показан производитель по IEEE. Тег «Виртуальный» включает приватные адреса телефонов и локально назначенные MAC. Он не подтверждает наличие виртуальной машины.')]],
    ['Статистика',[statsBox]],
    ['Tailscale',[tsBox]],
-   ['Настройки',[updates,time23,backup23]],['Журнал',[journal]],['Защита',[protection26]],['Telegram',[tgBox30]]
+   ['Настройки',[updates,box31,time23,backup23,server31]],['Журнал',[journal]],['Защита',[protection26]],['Telegram',[tgBox30]]
   ];
   const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
   const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
   const vpnActions=E('div',{style:'border-top:1px solid #8885;padding-top:12px'},[E('div',{style:group},[start,stop,refresh,more]),extra]);
   function selectTab(index){
+   if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
    tsActive=pages[index][0]==='Tailscale';
    active16=['Устройства','Статистика'].includes(pages[index][0])?pages[index][0]:'';
@@ -16184,7 +16381,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.30.0-r3'
+logstep 'Начало установки 1.31.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
