@@ -81,7 +81,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.0-r1
+pkgver = 1.17.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -95,7 +95,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.17.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -174,6 +174,10 @@ monitor=None
 fails=offset=0
 next_test=restart_at=0
 cool={}
+gate=True
+stable_since=None
+recoveries=0
+probe_at=0
 health_status=''
 event=''
 def cancel():
@@ -193,6 +197,7 @@ def commit(new):
     cfg=new
 
 def supervise():
+    global gate,stable_since,recoveries,probe_at
     global monitor,next_test,fails,offset,health_status,event,deadline,restart_at
     if not cfg['enabled']: return
     now=time.monotonic()
@@ -210,6 +215,10 @@ def supervise():
         current=live.get('country') or cfg['server']
         if not (D/'armed').exists() and not live.get('message','').startswith('Ошибка'): return
         request=dict(fails=fails,current=current,offset=offset,cool=[k for k,v in cool.items() if v>now])
+        request['gate']=gate
+        preferred=cfg.get('preferred')
+        if preferred and preferred!=current and now>=probe_at and not gate:
+            request['probe']=preferred
         monitor=subprocess.Popen(['python3','-B','/usr/libexec/beryl_health.py'],stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
         deadline=now+190
@@ -226,11 +235,41 @@ def supervise():
     cancel()
     next_test=now+30
     result=json.loads(raw)
+    if 'wan' in result:
+        fails=offset=recoveries=0
+        gate=True
+        if not result['wan']:
+            stable_since=None
+            health_status='Ожидание интернета'
+            next_test=now+10
+        elif stable_since is None:
+            stable_since=now
+            health_status='Интернет доступен · ждём 20 с'
+            next_test=now+20
+        else:
+            gate=False
+            stable_since=None
+            health_status='Ожидание проверки'
+            next_test=now
+        return
+    if gate or result.get('error'):
+        stable_since=None
+        recoveries=0
+        health_status='Ошибка проверки · повтор через 15 с'
+        next_test=now+15
+        return
     if result.get('ok'):
         fails=offset=0
         health_status='Туннель доступен · '+time.strftime('%H:%M:%S')
-        return
-    fails=min(fails+1,3)
+        if 'recovered' in result:
+            recoveries=recoveries+1 if result['recovered'] else 0
+            probe_at=now+(30 if recoveries else 120)
+            if recoveries==1:health_status+=' · возврат 1 из 2'
+        if recoveries<2:return
+        result={'switch':cfg['preferred']}
+    else:
+        recoveries=0
+        fails=min(fails+1,3)
     if 'switch' in result:
         target=result['switch']
         import beryl_health as health
@@ -238,7 +277,9 @@ def supervise():
         names=[e['name'] for e in entries]
         old=resolve(names,cfg['server'])
         if target==old or target not in options(names): return
-        commit(dict(cfg,server=target))
+        new=dict(cfg,server=target,preferred=cfg.get('preferred') or old)
+        if target==new['preferred']:new.pop('preferred')
+        commit(new)
         cool[old]=now+600
         event=time.strftime('%H:%M')+' · '+old+' → '+target
         apply(True)
@@ -261,11 +302,19 @@ class Panel(HTTPServer):
             next_test=time.monotonic()+30
             health_status='Ошибка проверки · повтор через 30 с'
 
+def reset_checks():
+    global gate,stable_since,recoveries,probe_at
+    gate=True
+    stable_since=None
+    recoveries=0
+    probe_at=time.monotonic()+120
+
 def apply(reserve=False):
     global fails,offset,next_test,health_status,event
     cancel()
     fails=offset=0
-    next_test=time.monotonic()+20
+    reset_checks()
+    next_test=time.monotonic()+2
     health_status='Ожидание проверки'
     if not reserve: event=''
 
@@ -333,6 +382,7 @@ class Handler(BaseHTTPRequestHandler):
                 commit(dict(cfg,auto=action=='auto_on'))
                 cancel()
                 fails=offset=0
+                reset_checks()
                 next_test=time.monotonic()+1
                 health_status='Ожидание проверки'
                 return self.respond(b'{}')
@@ -350,6 +400,7 @@ class Handler(BaseHTTPRequestHandler):
             elif action=='delete':
                 del new['profiles'][x['name']]
                 if x['name']==new['current']:
+                    new.pop('preferred',None)
                     new.update(current='',enabled=False)
             else:
                 name=x['name'].strip()
@@ -363,6 +414,7 @@ class Handler(BaseHTTPRequestHandler):
                 choice=x.get('country','')
                 if not isinstance(choice,str) or len(choice)>200: raise ValueError()
                 if not choice and not u and name==cfg['current']: choice=cfg['server']
+                new.pop("preferred",None)
                 new.update(current=name,server=choice,interval=str(int(x['interval'])),enabled=action=='start')
             previous=cfg['profiles'].get(cfg['current'])
             commit(new)
@@ -1207,8 +1259,29 @@ def candidate(proxy):
                 x.kill()
                 x.wait()
 
+def internet():
+    for url in ('https://ya.ru/', 'https://www.cloudflare.com/cdn-cgi/trace',
+                'https://www.google.com/generate_204'):
+        try:
+            r=sp.run(['curl','-q','-4','--noproxy','*','--max-time','4','-so','/dev/null',
+                      '-w','%{http_code}',url],capture_output=True,timeout=6)
+            if r.returncode==0 and r.stdout in (b'200',b'204',b'301',b'302'):return True
+        except (OSError,sp.TimeoutExpired):pass
+    return False
+
 def roundtrip(request):
-    if online(10809): return {'ok':True}
+    if request.get('gate'):
+        return {'wan':internet()}
+    if online(10809):
+        preferred=request.get('probe')
+        if preferred:
+            try:
+                entries=load()
+                idx=b.options([e['name'] for e in entries])[preferred]
+                return {'ok':True,'recovered':bool(candidate(entries[idx]['proxy']))}
+            except Exception:return {'ok':True,'recovered':False}
+        return {'ok':True}
+    if not internet():return {'wan':False}
     if request['fails']<2: return {'ok':False}
     try: entries=load()
     except (OSError,ValueError,KeyError):
@@ -1230,7 +1303,7 @@ def roundtrip(request):
         try:
             if candidate(entries[choices[n]]['proxy']):
                 if online(10809): return {'ok':True}
-                return {'switch':n}
+                return {'switch':n} if internet() else {'wan':False}
         except Exception: pass
     return {'unavailable':True}
 
@@ -1380,7 +1453,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.0-r1'
+VERSION='1.17.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2245,7 +2318,7 @@ return view.extend({
    summary.textContent=[s.current||'Нет подписки',s.country,s.auto?'Авторезерв включён':'Авторезерв выключен',s.enabled?s.health:''].filter(Boolean).join(' · ');showUpdate(s.update);
    automatic.checked=!!s.auto;
    health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
-    [s.health,s.event].filter(Boolean).join(' · ');
+    [s.health,s.preferred?'Предпочтительный сервер · '+s.preferred:'',s.event].filter(Boolean).join(' · ');
    const available=profiles.value===s.current && !url.value ? (s.countries||[]) : [];
    const key=JSON.stringify(available);
    if(init||nodes.dataset.key!==key){
@@ -2709,7 +2782,7 @@ return view.extend({
    ['Обзор',[ipBlock,summary,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),
     E('p',{},'При включённом VPN выбор сервера сразу переключает туннель. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
-    row('Авторезерв',E('div',{},[E('label',{},[automatic,' Переключать сервер после трёх неудачных проверок']),health]))]],
+    row('Авторезерв',E('div',{},[E('label',{},[automatic,' Переключаться после трёх сбоев при доступном интернете и возвращаться на выбранный сервер']),health]))]],
    ['Подписки',[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
    ['Маршрутизация',[E('p',{},'Белый список идёт напрямую. Остальной внешний трафик IPv4 сети br-lan проходит через VPN. Пересылка IPv6 заблокирована.'),siteSection]],
    ['Диагностика',[diag]],
@@ -2767,7 +2840,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.0-r1'
+logstep 'Начало установки 1.17.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
