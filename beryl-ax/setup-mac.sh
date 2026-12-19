@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=306bac829a56a80c53ff20816019fb505f885bd5db9b89ae444607f9a8a4ed59
+sha=197c6fd2cdf1ce63869fcc95be720333dcaef029ca0dac3d547ec016c879bcf1
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -146,7 +146,7 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:]==['opkg']
-version='2.1.0-r2'
+version='2.1.1-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -190,7 +190,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.1.0-r2
+pkgver = 2.1.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -204,7 +204,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.1.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.1.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2152,6 +2152,47 @@ def report(client=''):
                 first=min(days,default=''),sample=data.get('at',0))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_dhcp.py" <<'BERYL_FILE'
+"""Advertise the LAN router as DNS, respecting custom DHCP settings."""
+from pathlib import Path
+import re,subprocess as sp
+from beryl_lan import get,run
+
+KEY='dhcp.lan.dhcp_option_force'
+VALUE='6,0.0.0.0'
+
+def custom(text):
+    return any(re.search(r'(?:^|[,=\s\x27"])(?:6|option:dns-server)(?=[,\s\x27"]|$)',line)
+               for line in text.splitlines() if 'dhcp_option' in line or line.strip().startswith('dhcp-option'))
+
+def install():
+    if get('dhcp.lan.interface')!='lan' or get('dhcp.lan.ignore') in ('1','true','on','yes') or get('dhcp.lan.dhcpv4') not in ('','server'):
+        return 'DHCP LAN inactive, unchanged'
+    if get('passthrough.passthrough.enable')=='1' or get('dhcp.@dnsmasq[0].port') not in ('','53') or get('dhcp.@dnsmasq[1]'):
+        return 'Custom DNS service, unchanged'
+    if 'dhcp_option_force' not in Path('/etc/init.d/dnsmasq').read_text():
+        return 'No dhcp_option_force support'
+    if VALUE in get(KEY).split():return 'DHCP DNS already enabled'
+    cfg=run('uci','show','dhcp')
+    files=[Path('/etc/dnsmasq.conf'),*Path('/tmp/dnsmasq.d').glob('*.conf'),*Path('/etc/dnsmasq.d').glob('*.conf')]
+    if custom(cfg) or any(custom(p.read_text(errors='replace')) for p in files if p.is_file()):
+        return 'Existing DHCP DNS preserved'
+    if run('uci','changes','dhcp'):raise RuntimeError('Uncommitted DHCP edits')
+    run('uci','add_list',KEY+'='+VALUE)
+    try:
+        run('uci','commit','dhcp')
+        run('/etc/init.d/dnsmasq','restart')
+        if VALUE not in get(KEY).split():raise RuntimeError('DHCP option 6 missing')
+    except Exception:
+        sp.run(['uci','-q','del_list',KEY+'='+VALUE])
+        run('uci','commit','dhcp')
+        run('/etc/init.d/dnsmasq','restart')
+        raise
+    return 'DHCP LAN option 6 enabled'
+
+if __name__=='__main__':print(install())
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_dns.py" <<'BERYL_FILE'
 """Activate loopback-only encrypted DNS after testing the upstream."""
 import ipaddress,json,re,subprocess as sp,time
@@ -2223,12 +2264,18 @@ def apply(text):
         sp.run(['/etc/init.d/dnsmasq','restart'],timeout=20)
         raise
 
+def vpn_available(retry=False):
+    if 'doh' in txt('proto.on.quad9.net',VPN):return True
+    if not retry:return False
+    time.sleep(.5)
+    return 'doh' in txt('proto.on.quad9.net',VPN)
+
 def policy(successes):
     armed=(D/'armed').exists()
     current=CONF.read_text() if CONF.exists() else ''
     import beryl_features as features
     adguard=0
-    if armed and 'doh' in txt('proto.on.quad9.net',VPN):
+    if armed and vpn_available(current==config(VPN)):
         successes+=1
         if successes>=2 or current and current!=config(DIRECT):
             info=features.adguard()
@@ -2874,7 +2921,7 @@ def roundtrip(request):
     if not internet():return {'wan':False}
     if request['fails']<2:
         import beryl_dns as dns
-        return {'ok':False,'dns_failed':not dns.txt('proto.on.quad9.net',dns.VPN)}
+        return {'ok':False,'dns_failed':not dns.vpn_available(True)}
     try: entries=load()
     except (OSError,ValueError,KeyError):
         entries=b.subscription(b.setting('url'))
@@ -3974,7 +4021,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.1.0-r2'
+VERSION='2.1.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17010,7 +17057,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.1.0-r2'
+logstep 'Начало установки 2.1.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
@@ -17045,6 +17092,9 @@ if [ "$yt_changed" = 1 ]; then
  /etc/init.d/dnsmasq restart
 fi
 # End YouTube DNS
+dhcp_result=$(python3 -B /usr/libexec/beryl_dhcp.py)
+echo "$dhcp_result"
+logstep "$dhcp_result"
 mkdir -p /etc/beryl
 chmod 700 /etc/beryl
 ip=$(uci get network.lan.ipaddr | cut -d/ -f1)
