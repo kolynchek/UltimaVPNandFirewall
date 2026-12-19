@@ -5,12 +5,15 @@ umask 077
 die() { echo "$*" >&2; exit 1; }
 mode=install
 force=0
+compact=0
+with_ts=0
 for arg in "$@"; do
  case "$arg" in
+  --with-tailscale) with_ts=1 ;;
   --force) force=1 ;;
   --check|--verify|--build-only) mode=$arg ;;
   install) : ;;
-  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force]'; exit 0 ;;
+  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force] [--with-tailscale]'; exit 0 ;;
   *) die "Неизвестный параметр $arg" ;;
  esac
 done
@@ -24,10 +27,18 @@ compat() {
  else die "$1. Для принудительной установки добавьте --force."; fi
 }
 case "$board" in
+ cudy,tr3000-v1)
+  model='Cudy TR3000 V1'
+  case "$release" in
+   25.12.*) case "${release#25.12.}" in ''|*[!0-9]*) die 'Cudy: требуется стабильная 25.12.x' ;; esac ;;
+   *) die 'Cudy: требуется OpenWrt 25.12.x' ;;
+  esac
+  compact=1 ;;
  glinet,mt3000-snand|glinet,gl-mt3000|glinet,mt3000) model='Beryl AX (GL-MT3000)' ;;
  glinet,gl-mt3600be) model='Beryl 7 (GL-MT3600BE)' ;;
  *) model='OpenWrt'; compat 'Модель не проверена на совместимость' ;;
 esac
+if [ "$with_ts" = 1 ] && [ "$compact" != 1 ]; then die '--with-tailscale применяется только на Cudy'; fi
 echo "Модель: $model"
 pm=apk
 case "$release" in
@@ -72,6 +83,59 @@ sys.exit(int(failed))
 VERIFY
  exit 0
 fi
+cudy_space() {
+ space=$(df -k /overlay | awk 'END {print $4}')
+ [ "${space:-0}" -ge "$1" ] || die "Cudy: требуется $1 КиБ в /overlay, доступно ${space:-0} КиБ."
+}
+cudy_prepare() {
+ # The stock APK client verifies the repository index and packages. Only
+ # extract the two executables to tmpfs, without package hooks on the host.
+ [ ! -e /etc/init.d/cudy-vpn-bin ] || return 0
+ apk update
+ stage=$(mktemp -d /tmp/kol-cudy.XXXXXX)
+ trap 'rm -rf "$stage"' EXIT
+ root="$stage/root"
+ mkdir -p "$root/etc" "$root/lib/apk/db" "$root/var/cache"
+ cp -a /etc/apk "$root/etc/"
+ cp /lib/apk/db/installed "$root/lib/apk/db/"
+ cp -a /var/cache/apk "$root/var/cache/"
+ apk --root "$root" --no-scripts add xray-core dnscrypt-proxy2
+ for file in /usr/bin/xray /usr/sbin/dnscrypt-proxy; do
+  [ -x "$root$file" ] && [ ! -L "$root$file" ] || die "Cudy: нет $file в пакете"
+  xz -T1 -5 -c "$root$file" >"$stage/${file##*/}.xz"
+  xz -t "$stage/${file##*/}.xz"
+ done
+ size=$(du -k "$stage"/*.xz | awk '{n+=$1} END{print n}')
+ cudy_space "$((10240 + size))"
+ mkdir -p /usr/lib/cudy-vpn
+ cp "$stage"/*.xz /usr/lib/cudy-vpn/
+ cat >"$stage/cudy-vpn-bin" <<'CUDY_INIT'
+#!/bin/sh /etc/rc.common
+START=17
+start() {
+ local n d=/tmp/cudy-vpn-bin
+ umask 077
+ mkdir -p "$d" || return 1
+ [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = 0 ] || return 1
+ chmod 700 "$d" || return 1
+ for n in xray dnscrypt-proxy; do
+  [ -x "$d/$n" ] && continue
+  xz -dc "/usr/lib/cudy-vpn/$n.xz" >"$d/$n.new" || return 1
+  chmod 755 "$d/$n.new" && mv "$d/$n.new" "$d/$n" || return 1
+ done
+}
+CUDY_INIT
+ chmod 755 "$stage/cudy-vpn-bin"
+ cp "$stage/cudy-vpn-bin" /etc/init.d/cudy-vpn-bin
+ /etc/init.d/cudy-vpn-bin start
+ for file in /usr/bin/xray /usr/sbin/dnscrypt-proxy; do
+  cmp "$root$file" "/tmp/cudy-vpn-bin/${file##*/}"
+  ln -s "/tmp/cudy-vpn-bin/${file##*/}" "$file"
+ done
+ /etc/init.d/cudy-vpn-bin enable
+ rm -rf "$stage"
+ trap - EXIT
+}
 lan=br-lan
 if [ "$mode" != --build-only ]; then
  for cmd in uci ubus jsonfilter ip netstat; do command -v "$cmd" >/dev/null || die "Нет команды $cmd"; done
@@ -88,9 +152,25 @@ if [ "$mode" != --build-only ]; then
   if ip -4 rule show | grep -Eq '^700:|lookup 12345([[:space:]]|$)'; then die 'Занято правило 700 или таблица 12345.'; fi
   if netstat -ln | grep -Eq ':(9443|10085|10809|12345)[[:space:]]'; then die 'Занят один из портов 9443, 10085, 10809, 12345.'; fi
  fi
+ if [ "$compact" = 1 ]; then
+  available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  if [ -e /etc/init.d/cudy-vpn-bin ]; then
+   [ -x /usr/bin/xray ] && [ -x /usr/sbin/dnscrypt-proxy ] && /etc/init.d/cudy-vpn-bin enabled || die 'Cudy: проверьте службу cudy-vpn-bin'
+   for n in xray dnscrypt-proxy; do [ -s "/usr/lib/cudy-vpn/$n.xz" ] || die "Cudy: отсутствует архив $n"; done
+   cudy_space 6144
+   [ "${available:-0}" -ge 65536 ] || die 'Cudy: требуется 64 МиБ свободной ОЗУ'
+  else
+   for file in /usr/bin/xray /usr/sbin/dnscrypt-proxy; do
+    [ ! -e "$file" ] && [ ! -L "$file" ] || die "Cudy: уже установлен $file, замена отменена"
+   done
+   cudy_space 40000
+   [ "${available:-0}" -ge 270000 ] || die 'Cudy: требуется 270000 КиБ свободной ОЗУ'
+  fi
+ fi
  echo "LAN $lan ($ip). Проверка пройдена."
  [ "$mode" != --check ] || exit 0
  deps='openssh-client openssh-keygen openssh-sftp-client python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ if [ "$compact" = 1 ]; then deps=$(echo "$deps" | sed 's/xray-core dnscrypt-proxy2/xz/'); fi
  if [ "$pm" = opkg ] && [ ! -f /usr/share/zoneinfo/Europe/Moscow ]; then deps="$deps zoneinfo-europe"; fi
  missing=''
  for dep in $deps; do
@@ -108,6 +188,16 @@ if [ "$mode" != --build-only ]; then
    apk add $missing
   fi
  fi
+ if [ "$compact" = 1 ]; then cudy_prepare; fi
+ if [ "$with_ts" = 1 ] && ! command -v tailscale >/dev/null; then
+  if [ "$(df -k /overlay | awk 'END {print $4}')" -ge 49152 ]; then
+   apk update
+   apk add --simulate tailscale kmod-tun
+   apk add tailscale kmod-tun
+  else
+   echo 'Cudy: для Tailscale требуется 48 МиБ свободного места. Продолжаем без Tailscale.' >&2
+  fi
+ fi
 fi
 command -v python3 >/dev/null || die 'Не найден Python 3.'
 W=$(mktemp -d)
@@ -117,8 +207,9 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 """Build IPK or APK v2 archives on the router from the embedded source trees."""
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
-ipk=sys.argv[2:]==['opkg']
-version='2.3.0-r1'
+ipk=sys.argv[2:3]==['opkg']
+compact=sys.argv[3:]==['1'] and not ipk
+version='2.3.0-r2'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -129,6 +220,7 @@ def archive(items):
     return gzip.compress(buf.getvalue(),mtime=0)
 
 def build(name,tree,deps):
+    if compact:deps=deps.replace('xray-core dnscrypt-proxy2','xz')
     root=base/tree
     files=[p for p in sorted(root.rglob('*')) if p.is_file() and p.suffix != '.pyc']
     data=io.BytesIO()
@@ -162,7 +254,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.3.0-r1
+pkgver = 2.3.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -176,7 +268,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.3.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.3.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -3572,7 +3664,7 @@ def platform_info():
         except OSError:return ''
     board=text('/tmp/sysinfo/board_name')
     release=re.search(r"^DISTRIB_RELEASE=['\"]?(\d+\.\d+(?:\.\d+|-SNAPSHOT)?)['\"]?$",text('/etc/openwrt_release'),re.M)
-    return dict(model='GL-MT3600BE' if board=='glinet,gl-mt3600be' else 'GL-MT3000' if board in ('glinet,mt3000-snand','glinet,gl-mt3000','glinet,mt3000') else 'other',
+    return dict(model='Cudy TR3000 V1' if board=='cudy,tr3000-v1' else 'GL-MT3600BE' if board=='glinet,gl-mt3600be' else 'GL-MT3000' if board in ('glinet,mt3000-snand','glinet,gl-mt3000','glinet,mt3000') else 'other',
                 openwrt=release[1] if release else 'unknown')
 
 def state():
@@ -3849,6 +3941,7 @@ CFG=P/'nas.json'
 LOG=P/'nas-result'
 BOARDS={'glinet,mt3000-snand','glinet,gl-mt3000','glinet,mt3000','glinet,gl-mt3600be'}
 def supported(board,release):
+    if board=='cudy,tr3000-v1':return bool(re.fullmatch(r'25[.]12[.]\d+',release))
     if release.startswith("24.10."):return board in BOARDS and board!="glinet,gl-mt3600be" and bool(re.fullmatch(r"24[.]10[.]\d+",release))
     return board in BOARDS and (bool(re.fullmatch(r'25\.12\.\d+',release)) or board=='glinet,gl-mt3600be' and release=='25.12-SNAPSHOT')
 def platform():
@@ -3866,6 +3959,7 @@ def report():
             except (OSError,ValueError):pass
         chips.append(row)
     paths=[P,Path('/etc/kolynchek-update')]
+    if Path('/usr/lib/cudy-vpn').is_dir():paths.append(Path('/usr/lib/cudy-vpn'))
     sizes={str(p):sum(f.stat().st_size for f in p.rglob('*') if f.is_file() and not f.is_symlink()) for p in paths}
     return dict(total=fs.total,free=fs.free,used=fs.used,chips=chips,sizes=sizes,**platform())
 def validate(c):
@@ -4147,7 +4241,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.3.0-r1'
+VERSION='2.3.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4273,7 +4367,14 @@ def main(action):
         note('Несовместимая плата или прошивка. Установка остановлена.')
         return
     write(RAM/'check.sh',script)
-    run('sh',RAM/'check.sh','--check',timeout=40)
+    try:run('sh',RAM/'check.sh','--check',timeout=40)
+    except sp.CalledProcessError as e:
+        if platform()['board']!='cudy,tr3000-v1':raise
+        err=(e.stderr or b'').decode(errors='replace')
+        if '/overlay' in err:note('Недостаточно места во флеш Cudy. Проверьте раздел «Хранилище».')
+        elif 'ОЗУ' in err:note('Недостаточно свободной ОЗУ для обновления Cudy.')
+        else:note('Проверка Cudy не пройдена. Запустите установщик с --check через SSH.')
+        return
     current=read(ROOT/'current')
     old=local(current)
     if current['version']!=VERSION: raise ValueError()
@@ -16625,7 +16726,7 @@ return view.extend({
    const version=(v,re)=>typeof v==='string'&&re.test(v)?v:'unknown';
    return {
     format:1,package:version(s.update?.version,/^\d+\.\d+\.\d+-r\d+$/),
-    model:version(p.model,/^GL-MT(?:3000|3600BE)$/),
+    model:version(p.model,/^(?:GL-MT(?:3000|3600BE)|Cudy TR3000 V1)$/),
     openwrt:version(p.openwrt,/^\d+\.\d+(?:\.\d+|-SNAPSHOT)?$/),
     enabled:!!s.enabled,ready:!!s.ready,failover:!!s.auto,
     startup:(x.startup||[]).filter(([k,t])=>Object.hasOwn(stage24,k)&&Number.isFinite(t)).map(([k,t])=>[k,t]),
@@ -16980,7 +17081,8 @@ return view.extend({
      E('strong',{},'Флеш · занято '+percent+'% · свободно '+bytes16(x.free)),
      E('progress',{value:percent,max:100,style:'width:100%'}),
      E('p',{},percent>=90?'⚠ Мало свободного места':percent>=80?'Заполнение выше 80%':''),
-     ...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
+     ...(x.board==='cudy,tr3000-v1'?[E('p',{},'Cudy · компактная установка. Xray и DNSCrypt хранятся сжатыми и запускаются из ОЗУ. Для обновления оставьте минимум 6 МиБ флеш и 64 МиБ ОЗУ.'+(x.free<6291456?' Освободите место перед обновлением.':''))]:[]),
+    ...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
      ...x.chips.map(u=>E('p',{},u.name+' · максимум стираний блока '+(u.max_ec??'—')+' · плохих блоков '+(u.bad_peb_count??'—')+' · резерв '+(u.reserved_for_bad??'—')+(u.ro_mode?' · Только чтение':''))),
      E('small',{},x.chips.length?'UBI показывает счётчики блоков. Оставшийся ресурс зависит от микросхемы.':'Прошивка не предоставляет счётчики UBI.'));
     key31.value=r.public||'';
@@ -17062,6 +17164,7 @@ return view.extend({
    await api23('balance',{...last.plus.features.balance.config,enabled:false});draft32=null;update(await state(),false);note32.textContent='Запрошено отключение. Дождитесь статуса «Выключено».';
   });
   exp32.append(E('h3',{},'Балансировка · экспериментальная'),result32,
+   E('p',{},'Распределяет новые соединения между VPN-серверами этого роутера. Скорость одного соединения не суммируется. Для обычной работы достаточно выбрать сервер во вкладке «Серверы».'),
    E('p',{},'Приоритет у правил устройств, ручных групп и белых списков. Действующие соединения сохраняются. При отсутствии подходящих узлов используется основной маршрут VPN.'),
    E('label',{style:'display:block'},[enabled32,' Включить автоматические маршруты']),
    E('label',{style:'display:block'},[split32,' Распределять новые TCP-соединения по исходным портам']),
@@ -17283,7 +17386,7 @@ return view.extend({
    }
    await loadFleet();fleetNote.textContent=fleetStop?'Очередь остановлена':'Очередь завершена';
   }
-  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
+  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
    fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
@@ -17346,7 +17449,7 @@ fi
 panel="$W/root/usr/libexec/beryl.html"
 sed "s/@BERYL_MODEL@/$model/g" "$panel" >"$panel.tmp"
 mv "$panel.tmp" "$panel"
-python3 -B "$W/apk-builder.py" "$W" "$pm"
+python3 -B "$W/apk-builder.py" "$W" "$pm" "$compact"
 if [ "$pm" = apk ]; then apk --allow-untrusted verify "$W"/*.apk
 else
  for pkg in "$W"/*.ipk; do tar -tzf "$pkg" | grep -q 'control.tar.gz' || die 'Ошибка сборки IPK'; done
@@ -17369,7 +17472,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.3.0-r1'
+logstep 'Начало установки 2.3.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do

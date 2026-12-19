@@ -1,10 +1,10 @@
 # UltimaVPNandFirewall
 
-**[Beryl AX GL-MT3000 и Beryl 7 GL-MT3600BE — Kolynchek VPN 2.3.0 для OpenWrt 24 и 25](beryl-ax/README.md)**
+**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 2.3.0-r2 для OpenWrt 24 и 25](beryl-ax/README.md)**
 
 ## Полная установка Kolynchek VPN одной командой
 
-Подключите роутер к интернету и войдите по SSH как `root`. Beryl AX поддерживает OpenWrt 24.10.x с `opkg` и 25.12.x с `apk`. Для Beryl 7 используйте 25.12.x или 25.12-SNAPSHOT. Один скрипт автоматически выбирает формат пакетов.
+Подключите роутер к интернету и войдите по SSH как `root`. Beryl AX поддерживает OpenWrt 24.10.x с `opkg` и 25.12.x с `apk`. Для Beryl 7 используйте 25.12.x или 25.12-SNAPSHOT. Для Cudy TR3000 v1 R47 используйте стабильную OpenWrt 25.12.x и [компактный режим](beryl-ax/README.md#cudy). Один скрипт автоматически выбирает формат пакетов.
 
 **Скопировать команду** — нажмите значок двух квадратов в правом верхнем углу блока, затем вставьте строку в терминал роутера и нажмите Enter.
 
