@@ -116,7 +116,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 2.0.0-r1
+pkgver = 2.0.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -130,7 +130,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.0.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.0.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -3877,7 +3877,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.0.0-r1'
+VERSION='2.0.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4349,17 +4349,33 @@ def youtube_stream(network=False):
     marker=re.search(r'ytInitialPlayerResponse\s*=\s*',page)
     if not marker:return None,'Нет данных плеера YouTube'
     player=json.JSONDecoder().raw_decode(page,marker.end())[0]
-    if player.get('playabilityStatus',{}).get('status')!='OK':
-        return None,'YouTube не разрешил воспроизведение тестового ролика'
-    streams=player.get('streamingData',{})
-    videos=[f for f in streams.get('formats',[])+streams.get('adaptiveFormats',[]) if f.get('mimeType','').startswith('video/')]
-    if not videos:return None,'Плеер не сообщил видеоформаты'
-    if network:
-        if player.get('videoDetails',{}).get('videoId')!='M7lc1UVf-VE':
+    status=player.get('playabilityStatus',{}).get('status')
+    if network and status in ('OK','LOGIN_REQUIRED'):
+        vid=player.get('videoDetails',{}).get('videoId')
+        if not vid and status=='LOGIN_REQUIRED' and '"videoId":"M7lc1UVf-VE"' in page:
+            vid='M7lc1UVf-VE'
+        if vid!='M7lc1UVf-VE':
             return False,'Плеер не подтвердил тестовый ролик'
         code,img=network_asset('https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg',youtube_proxy)
         if code!=200 or len(img)<1024 or not img.startswith(b'\xff\xd8\xff') or not img.endswith(b'\xff\xd9'):
             return False,f'Обложка YouTube не подтверждена · HTTP {code}'
+        if status=='LOGIN_REQUIRED':
+            # Only probe the fixed connectivity path advertised by the page.
+            hosts=re.findall(r"ytimg[.]preload[(]'https://(rr[0-9]+---sn-[a-z0-9-]{1,48}[.]googlevideo[.]com)/generate_204'[)]",page.replace(chr(92)+'/', '/'))
+            if not hosts:return None,'YouTube требует вход · нет адреса проверки CDN'
+            for host in list(dict.fromkeys(hosts))[:2]:
+                try:
+                    code=command('curl','-q','-sS','-m','4',*youtube_proxy,'--max-filesize','16384','-o','/dev/null','-w','%{http_code}','https://'+host+'/generate_204')
+                except sp.SubprocessError:continue
+                if code=='204':
+                    return True,'VPN · обложка JPEG · видеосервер HTTP 204 · для воспроизведения нужен вход'
+            return False,'Видеосервер YouTube не подтвердил HTTP 204'
+    if status=='LOGIN_REQUIRED':return None,'YouTube требует вход для воспроизведения'
+    if status!='OK':
+        return None,'YouTube не разрешил воспроизведение тестового ролика'
+    streams=player.get('streamingData',{})
+    videos=[f for f in streams.get('formats',[])+streams.get('adaptiveFormats',[]) if f.get('mimeType','').startswith('video/')]
+    if not videos:return None,'Плеер не сообщил видеоформаты'
     for f in videos:
         url=f.get('url','')
         if not re.fullmatch(r'https://[a-z0-9.-]+\.googlevideo\.com/videoplayback\?[!-~]{1,8192}',url):continue
@@ -15807,7 +15823,7 @@ return view.extend({
   });
   const diag=E('div',{class:'cbi-section'},[E('h3',{},'Диагностика подключения'),
    E('div',{style:group},[quick14,network14,full14,copy14]),progress,
-   E('p',{},'Быстрая — 7 проверок. «Сеть» автоматически проверяет плеер, обложку и видеосервер YouTube, а также файлы привязки приложений Wildberries и Авито. Для проверки видео и главных страниц выберите «Полная проверка». Каждый из двух расширенных режимов обращается к внешним сервисам и измеряет скорость напрямую через Cloudflare (2 МБ вниз, 512 КиБ вверх). Результат — оценка короткой передачи.'),
+   E('p',{},'Быстрая — 7 проверок. «Сеть» автоматически проверяет плеер, обложку и видеосервер YouTube, а также файлы привязки приложений Wildberries и Авито. Если YouTube требует вход, «Сеть» проверяет доступность видеосервера без воспроизведения. Для проверки видео и главных страниц выберите «Полная проверка». Каждый из двух расширенных режимов обращается к внешним сервисам и измеряет скорость напрямую через Cloudflare (2 МБ вниз, 512 КиБ вверх). Результат — оценка короткой передачи.'),
    E('div',{style:group},[domain14,site14]),E('p',{},'Сайт — HTTPS по первому публичному IPv4. Маршрут рассчитан по активным правилам. Путь и параметры не нужны.'),
    note14,report,archive,E('p',{},'Сервисы проверяются по HTTPS через указанный выход. Это не проверка входа в аккаунт или воспроизведения. DNS и IPv6 проверяются на роутере. Клиентские DNS и VPN могут менять маршрут.')]);
   function advice14(n,v){
@@ -16885,7 +16901,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.0.0-r1'
+logstep 'Начало установки 2.0.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
