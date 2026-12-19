@@ -82,7 +82,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.19.0-r1
+pkgver = 1.20.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -96,7 +96,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.19.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.20.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -368,7 +368,7 @@ def reset_checks():
     recoveries=0
     probe_at=time.monotonic()+120
 
-def apply(reserve=False):
+def apply(reserve=False,pick=False):
     global fails,offset,next_test,health_status,event
     cancel()
     fails=offset=0
@@ -383,7 +383,7 @@ def apply(reserve=False):
         worker.wait()
     (D/'status').unlink(missing_ok=True)
     if cfg['enabled']:
-        worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'],env=dict(os.environ,BERYL_RESERVE='1' if reserve else '0'))
+        worker=subprocess.Popen(['python3','-B','/usr/libexec/beryl.py'],env=dict(os.environ,BERYL_PICK='1' if pick else '',BERYL_RESERVE='1' if reserve else '0'))
     else:
         subprocess.run(['/usr/libexec/beryl-fw','stop'])
         if not cfg['profiles']:
@@ -454,6 +454,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not cfg['enabled'] or not cfg['current']: raise ValueError()
                 apply()
                 return self.respond(b'{}')
+            pick=action=='pick'
+            if pick:
+                import beryl_catalog as catalog
+                entries=catalog.read(cfg['profiles'][x['name']]).get('entries',[])
+                if x['country'] not in catalog.labels(entries):raise ValueError()
+                x.update(url='',interval=cfg['interval'])
+                action='start'
             if action not in ('start','save','stop','delete'): raise ValueError()
             if action=='stop': new['enabled']=False
             elif action=='delete':
@@ -475,12 +482,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not choice and not u and name==cfg['current']: choice=cfg['server']
                 new.pop("preferred",None)
                 new.update(current=name,server=choice,interval=str(int(x['interval'])),enabled=action=='start')
+            removed=set(cfg['profiles'].values())-set(new['profiles'].values())
             previous=cfg['profiles'].get(cfg['current'])
             commit(new)
+            for old_url in removed:
+                (D/('catalog-'+hashlib.sha256(old_url.encode()).hexdigest())).unlink(missing_ok=True)
             if previous!=cfg['profiles'].get(cfg['current']):
                 (P/'reserve').unlink(missing_ok=True)
         except Exception: return self.send_error(400)
-        apply()
+        apply(pick=pick)
         self.respond(b'{}')
 def stop(*args):
     cfg['enabled']=False
@@ -872,7 +882,12 @@ def main():
                         else:
                             try:
                                 source=setting('url')
-                                entries=subscription(source)
+                                import beryl_catalog as catalog
+                                cached_entries=catalog.read(source).get('entries') if not child and os.environ.pop('BERYL_PICK','') else None
+                                entries=cached_entries or subscription(source)
+                                if not cached_entries:
+                                    try:catalog.remember(source,entries)
+                                    except (OSError,ValueError):pass
                                 if source!=setting('url'): raise ValueError()
                                 try: health.store(entries)
                                 except OSError: pass
@@ -957,6 +972,78 @@ def main():
             child.wait()
 if __name__=='__main__':
     main()
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_catalog.py" <<'BERYL_FILE'
+"""Private per-subscription cache in tmpfs. Only labels reach LuCI."""
+import fcntl, hashlib, json, subprocess, sys, time
+from pathlib import Path
+import beryl as b
+
+def config():
+    return json.loads(Path('/etc/beryl/settings').read_text())
+
+def key(url):
+    return 'catalog-'+hashlib.sha256(url.encode()).hexdigest()
+
+def read(url):
+    try:return b.read(key(url))
+    except (OSError,ValueError):return {}
+
+def labels(entries):
+    return list(b.options([e['name'] for e in entries]))
+
+def remember(url,entries):
+    if not any(e['proxy'] for e in entries):raise ValueError()
+    b.save(key(url),dict(entries=entries,until=time.monotonic()+3600*int(config()['interval'] or 24)))
+
+def refresh():
+    cfg=config()
+    valid={key(u) for u in cfg['profiles'].values()}
+    for p in b.D.glob('catalog-*'):
+        if p.name not in valid:p.unlink(missing_ok=True)
+    for name,url in cfg['profiles'].items():
+        old=read(url)
+        if name==cfg['current'] and not old:
+            try:
+                import beryl_health as h
+                if h.key()==key(url)[8:]:
+                    remember(url,h.load())
+                    continue
+            except (OSError,KeyError,ValueError):pass
+        if name==cfg['current'] and old and not old.get('error'):continue
+        if old.get('until',0)>time.monotonic():continue
+        try:
+            entries=b.subscription(url)
+            if config()['profiles'].get(name)==url:remember(url,entries)
+        except Exception:
+            old.update(error=True,until=time.monotonic()+120)
+            b.save(key(url),old)
+
+def state(s):
+    if s.get('error'):return
+    try:cfg=config()
+    except (OSError,ValueError):return
+    groups=[]
+    pending=False
+    for name,url in cfg['profiles'].items():
+        data=read(url)
+        names=labels(data.get('entries',[]))
+        current=name==s.get('current')
+        if current and s.get('countries'):names=s['countries']
+        due=not data or (time.monotonic()>=data['until'] and
+                         (data.get('error') or (not current and int(cfg['interval'])>0)))
+        pending=pending or due
+        groups.append(dict(profile=name,names=names,loading=bool(due),error=bool(data.get('error'))))
+    s['catalog']=groups
+    if pending or len(list(b.D.glob('catalog-*')))>len(set(cfg['profiles'].values())):
+        with (b.D/'catalog.lock').open('a') as lock:
+            try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:return
+            subprocess.Popen([sys.executable,'-B',__file__],pass_fds=(lock.fileno(),),
+                start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+if __name__=='__main__':refresh()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_countries.py" <<'BERYL_FILE'
@@ -1585,7 +1672,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.19.0-r1'
+VERSION='1.20.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2269,7 +2356,8 @@ def state(s):
     if not s.get('current'): return
     try:
         data=b.read('probe')
-        if data.pop('key')!=key(b.setting('url')): return
+        data.pop('key',None)
+        if data.pop('profile_key',None)!=profile_key(): return
         if data.get('running'):
             f=lock()
             if f:
@@ -2278,13 +2366,17 @@ def state(s):
         s['probe']=data
     except (OSError,ValueError,KeyError): pass
 
+def profile_key():
+    import beryl_catalog as catalog
+    return key(json.dumps(catalog.config()['profiles'],sort_keys=True))
+
 def start(name):
     cfg=json.loads(Path('/etc/beryl/settings').read_text())
     if not name or name!=cfg['current']: raise ValueError()
     f=lock()
     if not f: return
     with f:
-        b.save('probe',dict(key=key(cfg['profiles'][name]),running=True,results={}))
+        b.save('probe',dict(key=key(cfg['profiles'][name]),profile_key=profile_key(),running=True,results={},groups=[]))
         sp.Popen([sys.executable,'-B',__file__,str(f.fileno())],pass_fds=(f.fileno(),),
                  start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
@@ -2339,29 +2431,40 @@ def check(proxy):
 def main():
     data=b.read('probe')
     try:
-        url=b.setting('url')
-        if key(url)!=data['key']: raise ValueError()
-        entries=b.subscription(url)
-        choices=b.options([e['name'] for e in entries])
-        if not choices: raise ValueError()
-        data['total']=len(choices)
+        import beryl_catalog as catalog
+        cfg=catalog.config()
+        jobs=[]
+        for name,url in cfg['profiles'].items():
+            entries=catalog.read(url).get('entries')
+            if not entries:
+                try:
+                    entries=b.subscription(url)
+                    catalog.remember(url,entries)
+                except Exception:
+                    data['error']='Не все подписки доступны'
+                    continue
+            group=dict(profile=name,results={})
+            data['groups'].append(group)
+            for label,i in b.options([e['name'] for e in entries]).items():
+                jobs.append((group,label,entries[i]['proxy']))
+        data['total']=len(jobs)
         b.save('probe',data)
-        for label,i in choices.items():
-            if key(b.setting('url'))!=data['key']: raise ValueError()
-            proxy=entries[i]['proxy']
+        for group,label,proxy in jobs:
+            if profile_key()!=data['profile_key']:raise ValueError()
             try: result=latency(proxy)
             except Exception: result={}
             try: result['ok']=check(proxy)
             except Exception: result['ok']=False
-            data['results'][label]=result
+            group['results'][label]=result
+            if group['profile']==cfg['current']:data['results'][label]=result
             b.save('probe',data)
     except Exception:
-        data['error']='Не удалось проверить подписку. Проверьте подключение и повторите.'
+        data['error']='Не удалось проверить подписки. Повторите проверку.'
     finally:
         data.update(running=False,time=time.strftime('%d.%m %H:%M'))
         b.save('probe',data)
 
-if __name__=='__main__': main()
+if __name__=='__main__':main()
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_ts.py" <<'BERYL_FILE'
@@ -2670,6 +2773,8 @@ try:
   except (OSError,ValueError): applied={}
   data['sites_status']=('off' if not data.get('enabled') else 'error' if applied.get('error')
                         else 'active' if applied.get('applied')==data['sites'] else 'pending')
+  import beryl_catalog
+  beryl_catalog.state(data)
   beryl_probe.state(data)
   import beryl_ip
   beryl_ip.state(data)
@@ -2729,30 +2834,28 @@ return view.extend({
    automatic.checked=!!s.auto;
    health.textContent=!s.auto?'Отключено':!s.enabled?'VPN выключен':
     [s.health,s.preferred?'Предпочтительный сервер · '+s.preferred:'',s.event].filter(Boolean).join(' · ');
-   const available=profiles.value===s.current && !url.value ? (s.countries||[]) : [];
+   const groups=s.catalog||[{profile:s.current,names:s.countries||[]}];
+   const available=groups.flatMap(g=>g.names.map(n=>[g.profile,n]));
    const key=JSON.stringify(available);
    if(init||nodes.dataset.key!==key){
     nodes.dataset.key=key;
     nodes.replaceChildren();
-    if(!available.length) nodes.add(new Option('Автовыбор при первом запуске',''));
-    available.forEach(n=>nodes.add(new Option(n,n)));
-    nodes.disabled=!available.length;
-    if(available.includes(s.country))nodes.value=s.country;
+    if(!available.length)nodes.add(new Option('Загрузка серверов…',''));
+    available.forEach(pair=>nodes.add(new Option('',JSON.stringify(pair))));
    }
-   const probe=s.probe||{}, results=probe.results||{}, done=Object.values(results);
-   const active=profiles.value===s.current && !url.value && !!s.current;
-   test.disabled=!active||!!probe.running;
+   const probe=s.probe||{}, tests=probe.groups||[],done=tests.flatMap(g=>Object.values(g.results));
+   const notices=groups.filter(g=>g.loading||g.error).map(g=>g.profile+(g.loading?' — загрузка…':' — ошибка обновления'));
+   test.disabled=!s.current||!!probe.running||!available.length;
    test.textContent=probe.running?'Проверка…':'Проверить все серверы';
-   info.textContent=!active?'Сначала сохраните подписку.':probe.error||
-    (probe.running?(probe.total?'Проверено '+done.length+' из '+probe.total:'Загрузка подписки…'):
-     probe.time?probe.time+' · Работают '+done.filter(r=>r.ok).length+' из '+done.length:'');
-   available.forEach(function(n,i){
-    const r=results[n];
-    const label=!r?n+(probe.running?' · ожидает':''):(r.ok?'🟢 ':'🔴 ')+n+' · '+
-      (r.ms==null?'нет ответа':r.ms+' мс '+r.kind);
+   info.textContent=[probe.running?'Проверено '+done.length+' из '+(probe.total||'…'):
+    probe.time?probe.time+' · Работают '+done.filter(r=>r.ok).length+' из '+done.length:'Серверов: '+available.length,
+    probe.error,...notices].filter(Boolean).join(' · ');
+   available.forEach(([profile,n],i)=>{
+    const g=tests.find(x=>x.profile===profile),r=g&&g.results[n];
+    const label=(r?(r.ok?'🟢 ':'🔴 '):'')+n+' · '+profile+(r?' · '+(r.ms==null?'нет ответа':r.ms+' мс '+r.kind):'');
     if(nodes.options[i].text!==label)nodes.options[i].text=label;
    });
-   if(!switching && s.enabled && available.includes(s.country))nodes.value=s.country;
+   if(!switching)nodes.value=JSON.stringify([s.current,s.country]);
    nodes.disabled=switching||!available.length;
    controls();
   }
@@ -2775,8 +2878,14 @@ return view.extend({
    refresh.textContent=refresh.disabled?'Обновление…':'Обновить списки и подписку';
   }
   nodes.onchange=async function(){
-   const target=nodes.value, profile=profiles.value;
-   if(switching||!last.enabled||!target||target===last.country||profile!==last.current||url.value)return;
+   if(switching||!nodes.value)return;
+   const [profile,target]=JSON.parse(nodes.value);
+   if(last.enabled&&profile===last.current&&target===last.country)return;
+   if(url.value||name.value!==profiles.value||String(interval.value)!==String(last.interval)){
+    update(last,false);
+    ui.addNotification(null,E('p',{},'Сначала сохраните изменения на вкладке «Подписки».'));
+    return;
+   }
    switching=true;
    vpnIP.textContent='Проверка…';
    ipNote.textContent='';
@@ -2784,15 +2893,13 @@ return view.extend({
    status.textContent='Переключение на '+target+'…';
    try{
     const saved=await state();
-    if(saved.error||!saved.enabled||saved.current!==profile||!saved.countries.includes(target))throw Error();
-    if(saved.country!==target){
-     const result=await apply(profile,'start',target,String(saved.interval),'');
-     if(result.error)throw Error();
-    }
+    if(saved.error||!saved.catalog.some(g=>g.profile===profile&&g.names.includes(target)))throw Error();
+    const result=await apply(profile,'pick',target,String(saved.interval),'');
+    if(result.error)throw Error();
     const current=await state();
-    if(current.error)throw Error();
+    if(current.error||current.current!==profile)throw Error();
     switching=false;
-    update(current,false);
+    update(current,true);
    }catch(e){
     switching=false;
     update(last,false);
@@ -2807,7 +2914,7 @@ return view.extend({
     if(action==='delete'&&!confirm('Удалить подписку «'+profiles.value+'»?'))return;
     if(action==='save'&&last.enabled&&!confirm('Сохранить настройки и выключить VPN?'))return;
     toggleMore(false);
-    return apply(action==='delete'?profiles.value:name.value,action,nodes.value,String(interval.value),url.value).then(function(r){
+    return apply(action==='delete'?profiles.value:name.value,action,(!url.value&&name.value===last.current?last.country||'':''),String(interval.value),url.value).then(function(r){
      if(r.error)return ui.addNotification(null,E('p',{},'Проверьте настройки и доступность панели. Для обновления запустите VPN.'));
      return state().then(function(s){update(s,['start','save','delete'].includes(action))});
     });
@@ -2815,7 +2922,7 @@ return view.extend({
   }
   const info=E('span',{'aria-live':'polite'});
   const test=E('button',{type:'button',class:'btn cbi-button cbi-button-action',click:ui.createHandlerFn(this,function(){
-   return apply(profiles.value,'probe','','','').then(function(r){
+   return apply(last.current,'probe','','','').then(function(r){
     if(r.error)return ui.addNotification(null,E('p',{},'Не удалось начать проверку.'));
     return state().then(function(s){update(s,false)});
    });
@@ -3236,9 +3343,9 @@ return view.extend({
   const pages=[
    ['Обзор',[ipBlock,summary,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),
-    E('p',{},'При включённом VPN выбор сервера сразу переключает туннель. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
+    E('p',{},'Выбор сервера сразу включает его подписку и запускает VPN. После названия указана подписка. 🟢 HTTPS работает, 🔴 проверка не прошла. TCP показывает задержку подключения, если ICMP недоступен.'),
     row('Авторезерв',E('div',{},[E('label',{},[automatic,' Переключаться после трёх сбоев при доступном интернете и возвращаться на выбранный сервер']),health]))]],
-   ['Подписки',[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
+   ['Подписки',[E('p',{},'Для подключения выберите сервер на вкладке «Серверы». Здесь можно выбрать подписку для редактирования или добавить новую.'),shortcut('Выбрать сервер',1),row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
    ['Маршрутизация',[E('p',{},'Белый список идёт напрямую. Остальной внешний трафик IPv4 сети br-lan проходит через VPN. Пересылка IPv6 заблокирована.'),siteSection]],
    ['Диагностика',[diag]],
    ['Устройства',[devicesBox]],
@@ -3295,7 +3402,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.19.0-r1'
+logstep 'Начало установки 1.20.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
