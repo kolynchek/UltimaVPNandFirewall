@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=cfcf53bc07b40bf0dedfd0fc5cae24b3c765fac7c841e48d38f0b4b96d8e697b
+sha=bbe357f3e69792aa9d95c0cba6f469dd80b7850420bb3c6fad20653989396347
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -148,7 +148,7 @@ start() {
  local n d=/tmp/cudy-vpn-bin
  umask 077
  mkdir -p "$d" || return 1
- [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = 0 ] || return 1
+ [ ! -L "$d" ] && [ -O "$d" ] || return 1
  chmod 700 "$d" || return 1
  for n in xray dnscrypt-proxy; do
   [ -x "$d/$n" ] && continue
@@ -188,7 +188,12 @@ if [ "$mode" != --build-only ]; then
   available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
   if [ -e /etc/init.d/cudy-vpn-bin ]; then
    [ -x /usr/bin/xray ] && [ -x /usr/sbin/dnscrypt-proxy ] && /etc/init.d/cudy-vpn-bin enabled || die 'Cudy: проверьте службу cudy-vpn-bin'
-   for n in xray dnscrypt-proxy; do [ -s "/usr/lib/cudy-vpn/$n.xz" ] || die "Cudy: отсутствует архив $n"; done
+   for n in xray dnscrypt-proxy; do
+    [ ! -s "/usr/lib/cudy-vpn/$n.xz" ] || continue
+    image="/usr/lib/cudy-vpn/$n.sqfs"
+    [ -s "$image" ] && [ -s "$image.sha256" ] && command -v unsquashfs >/dev/null && grep -q 'Kolynchek Cudy dual loader' /etc/init.d/cudy-vpn-bin || die "Cudy: отсутствует архив или загрузчик $n"
+    [ "$(sha256sum "$image" | cut -d' ' -f1)" = "$(cat "$image.sha256")" ] || die "Cudy: повреждён образ $n"
+   done
    cudy_space 6144
    [ "${available:-0}" -ge 65536 ] || die 'Cudy: требуется 64 МиБ свободной ОЗУ'
   else
@@ -244,7 +249,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.5.1-r1'
+version='2.5.2-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -289,7 +294,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.5.1-r1
+pkgver = 2.5.2-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -303,7 +308,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.5.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.5.2-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1981,6 +1986,164 @@ def resolve(names,choice):
     if choice.isdecimal() and 0<int(choice)<=len(names):
         return next((k for k,i in choices.items() if i==int(choice)-1),'')
     return choice or next(iter(choices),'')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_cudy.py" <<'BERYL_FILE'
+"""Opt-in Cudy storage migration. Never change binaries used by running daemons."""
+import fcntl, hashlib, os, shutil, subprocess as sp, sys, tempfile
+from pathlib import Path
+STORE=Path('/usr/lib/cudy-vpn')
+BIN=Path('/tmp/cudy-vpn-bin')
+INIT=Path('/etc/init.d/cudy-vpn-bin')
+PROGRAMS=('xray','dnscrypt-proxy')
+BOOT=r'''#!/bin/sh /etc/rc.common
+# Kolynchek Cudy dual loader v1
+START=17
+start() {
+ local n d=/tmp/cudy-vpn-bin s=/usr/lib/cudy-vpn m x t result=0
+ umask 077
+ mkdir -p "$d" || return 1
+ [ ! -L "$d" ] && [ -O "$d" ] || return 1
+ chmod 700 "$d" || return 1
+ for n in xray dnscrypt-proxy; do
+  [ -x "$d/$n" ] && continue
+  m="$d/.$n-ro"
+  x="$s/$n.sqfs"
+  t="$d/$n.new"
+  rm -f "$t"
+  if [ -s "$s/$n.xz" ]; then
+   xz -dc "$s/$n.xz" >"$t" || { rm -f "$t"; result=1; continue; }
+  else
+   [ -s "$x" ] && [ "$(sha256sum "$x" | cut -d' ' -f1)" = "$(cat "$x.sha256")" ] || { result=1; continue; }
+   if [ ! -f "$s/force-ram" ] && mkdir -p "$m" && mount -t squashfs -o loop,ro,nosuid,nodev "$x" "$m"; then
+    if [ -x "$m/$n" ] && ln -s "$m/$n" "$d/$n"; then continue; fi
+    umount "$m"
+   fi
+   logger -t kolynchek "Cudy: RAM fallback $n"
+   unsquashfs -processors 1 -mem 16M -cat "$x" "$n" >"$t" || { rm -f "$t"; result=1; continue; }
+  fi
+  chmod 755 "$t" && mv "$t" "$d/$n" || result=1
+ done
+ return "$result"
+}
+'''
+
+def require(ok,reason):
+    if not ok:raise RuntimeError(reason)
+
+def sha(p):
+    with p.open('rb') as src:return hashlib.file_digest(src,'sha256').hexdigest()
+
+def check_stream(cmd,source):
+    with sp.Popen(cmd,stdout=sp.PIPE) as proc:
+        digest=hashlib.file_digest(proc.stdout,'sha256')
+        require(proc.wait()==0 and digest.hexdigest()==sha(source),'Распакованный файл отличается от оригинала')
+
+def atomic(path,raw,mode=0o600):
+    tmp=path.with_name(path.name+'.new')
+    try:
+        with tmp.open('xb') as f:
+            os.fchmod(f.fileno(),mode)
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+        os.sync()
+    finally:tmp.unlink(missing_ok=True)
+
+def space(free,image,old):
+    return free-image>=2*1024**2 and free-image+old>=7*1024**2
+
+def convert(n,restore=False):
+    old=STORE/(n+('.sqfs' if restore else '.xz'))
+    dst=STORE/(n+('.xz' if restore else '.sqfs'))
+    src=BIN/n
+    if not old.exists():
+        require(dst.is_file(),'Отсутствуют файлы '+n)
+        return
+    if dst.exists():
+        # Both can survive an interrupted rename. The old file remains authoritative.
+        require(not dst.is_symlink() and dst.is_file(),'Некорректный файл '+n)
+    if restore:
+        require(not src.is_symlink(),'Сначала выполните ram и перезагрузите Cudy')
+    cat=['unsquashfs','-processors','1','-mem','16M','-cat']
+    def verify(path,is_xz):
+        check_stream(['xz','-dc',path] if is_xz else cat+[path,n],src)
+    verify(old,not restore)
+    if dst.exists():
+        verify(dst,restore)
+        if not restore:
+            require((STORE/(n+'.sqfs.sha256')).read_text().strip()==sha(dst),'Неверный хеш образа')
+        old.unlink()
+        os.sync()
+        return
+    print('Подготовка',n,flush=True)
+    with tempfile.TemporaryDirectory(dir='/tmp',prefix='kol-image-') as name:
+        work=Path(name)
+        candidate=work/dst.name
+        if restore:
+            with candidate.open('wb') as out:sp.run(['xz','-T1','-4','-c',src],stdout=out,check=True)
+        else:
+            sp.run(['mksquashfs',src,candidate,'-noappend','-comp','xz','-b','256K','-processors','1','-mem','24M','-single-reader','-no-progress','-no-xattrs'],check=True,stdout=sp.DEVNULL)
+        require(space(shutil.disk_usage(STORE).free,candidate.stat().st_size,old.stat().st_size),'Недостаточно места для безопасной замены '+n)
+        stage=STORE/(dst.name+'.part')
+        try:
+            with stage.open('xb') as out,candidate.open('rb') as inp:
+                shutil.copyfileobj(inp,out)
+                out.flush()
+                os.fsync(out.fileno())
+            require(sha(candidate)==sha(stage),'Ошибка записи образа')
+            verify(stage,restore)
+            if not restore:
+                mount=work/'test'
+                mount.mkdir()
+                sp.run(['mount','-t','squashfs','-o','loop,ro,nosuid,nodev',stage,mount],check=True)
+                try:
+                    require(sha(mount/n)==sha(src),'Файл в образе отличается')
+                    sp.run([mount/n,'version' if n=='xray' else '-version'],check=True,timeout=15,stdout=sp.DEVNULL)
+                finally:sp.run(['umount',mount],check=True)
+                atomic(STORE/(n+'.sqfs.sha256'),(sha(stage)+'\n').encode())
+            stage.replace(dst)
+            os.sync()
+            old.unlink()
+            os.sync()
+            print(n,'готово',dst.stat().st_size,'байт')
+        finally:stage.unlink(missing_ok=True)
+
+def main(mode):
+    os.umask(0o077)
+    require(mode in ('enable','ram','restore'),'Команды: enable | ram | restore')
+    require(os.getuid()==0 and Path('/tmp/sysinfo/board_name').read_text().strip()=='cudy,tr3000-v1','Только Cudy TR3000 v1')
+    require(INIT.is_file() and not INIT.is_symlink() and STORE.is_dir() and not STORE.is_symlink(),'Требуется Cudy Lite')
+    require(not BIN.is_symlink() and BIN.stat().st_uid==0,'Проверьте каталог программ')
+    for n,path in zip(PROGRAMS,('/usr/bin/xray','/usr/sbin/dnscrypt-proxy')):
+        require(Path(path).readlink()==BIN/n and os.access(BIN/n,os.X_OK),'Неизвестный путь '+n)
+    flag=STORE/'force-ram'
+    if mode=='ram':
+        atomic(flag,b'1')
+        print('После перезагрузки программы будут распакованы в ОЗУ.')
+        return
+    mem=next(int(s.split()[1]) for s in Path('/proc/meminfo').read_text().splitlines() if s.startswith('MemAvailable:'))
+    require(mem>=98304 and shutil.disk_usage('/tmp').free>=24*1024**2,'Нужно 96 МиБ доступной ОЗУ и 24 МиБ в /tmp')
+    require(shutil.which('unsquashfs') and shutil.which('xz'),'Нужны unsquashfs и xz')
+    if mode=='enable':
+        require(shutil.which('mksquashfs') and 'squashfs' in Path('/proc/filesystems').read_text() and Path('/dev/loop-control').exists(),'Проверьте поддержку SquashFS и loop')
+    if INIT.read_text()!=BOOT:
+        require('cudy-vpn-bin' in INIT.read_text() and 'xz -dc' in INIT.read_text(),'Неизвестный загрузчик')
+        require(all((STORE/(n+'.xz')).is_file() for n in PROGRAMS),'Неизвестный загрузчик')
+        atomic(STORE/'original-init',INIT.read_bytes())
+        atomic(INIT,BOOT.encode(),0o755)
+    for n in PROGRAMS:convert(n,mode=='restore')
+    flag.unlink(missing_ok=True)
+    os.sync()
+    print('Готово. Перезагрузите роутер для применения.')
+
+if __name__=='__main__':
+    try:
+        with open('/var/lock/kolynchek-cudy.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            main(sys.argv[1] if len(sys.argv)==2 else '')
+    except Exception as exc:sys.exit('Cudy: '+str(exc))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_devices.py" <<'BERYL_FILE'
@@ -4243,10 +4406,17 @@ def memory(proc=Path('/proc'),bins=Path('/tmp/cudy-vpn-bin')):
                 parts[key]=parts.get(key,0)+value*1024
         except (OSError,StopIteration,IndexError,ValueError):continue
     tmp=0
+    modes={}
     for name in ('xray','dnscrypt-proxy'):
-        try:tmp+=(bins/name).stat().st_blocks*512
+        try:
+            path=bins/name
+            if path.is_symlink() and path.is_file() and os.path.ismount(path.resolve().parent):
+                modes[name]='SquashFS'
+            elif path.is_file() and not path.is_symlink():
+                tmp+=path.stat().st_blocks*512
+                modes[name]='ОЗУ'
         except OSError:pass
-    return dict(total=total,available=available,parts=parts,tmp=tmp,anon=sum(parts.values()))
+    return dict(total=total,available=available,parts=parts,tmp=tmp,modes=modes,anon=sum(parts.values()))
 
 def report():
     fs=shutil.disk_usage('/overlay')
@@ -4732,7 +4902,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.5.1-r1'
+VERSION='2.5.2-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17589,7 +17759,9 @@ return view.extend({
       E('small',{},Object.entries(x.memory.parts).map(([k,v])=>k+' '+bytes16(v)).join(' · ')),
       E('p',{},'Доступная память включает освобождаемый кеш. Показатели процессов не включают файлы в /tmp.')]:[]),
      ...(x.board==='cudy,tr3000-v1'?[E('strong',{},'Cudy Lite'),
-      E('p',{},'Распакованные Xray и DNSCrypt в ОЗУ · '+(x.memory?.tmp?bytes16(x.memory.tmp):'нет данных')),
+      E('p',{},'Xray · '+(x.memory?.modes?.xray||'нет данных')+' / DNSCrypt · '+(x.memory?.modes?.['dnscrypt-proxy']||'нет данных')),
+      E('p',{},'Полные копии программ в /tmp · '+(Object.keys(x.memory?.modes||{}).length===2?bytes16(x.memory.tmp):'нет данных')),
+      E('small',{},'SquashFS загружает блоки по мере обращения. Память процессов и файловый кеш учитываются отдельно.'),
       E('p',{},'Для обновления нужно 6 МиБ свободной флеш и 64 МиБ доступной ОЗУ. Это порог проверки перед установкой.'),
       E('p',{},x.free<6291456?'⚠ Недостаточно места во флеш':!x.memory?'Проверьте доступную ОЗУ':x.memory.available<67108864?'⚠ Недостаточно доступной ОЗУ':'Памяти для обновления достаточно')]:[]),
     ...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
@@ -18042,7 +18214,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.5.1-r1'
+logstep 'Начало установки 2.5.2-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
