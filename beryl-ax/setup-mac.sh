@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=7390d664f167d65437ad6bdd3ed67b9a1f1aa2381da735f557ee25366575031d
+sha=1e952d66e2f2f27bc7f673fb6a3be94ffd775521b537156c8444a12f18abfa9d
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.15.1-r1
+pkgver = 1.16.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.15.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.16.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -157,21 +157,27 @@ ip -4 route add local default dev lo table 12345
 ip -4 rule add pref 700 fwmark 0x4000000/0x4000000 lookup 12345
 nft -f - <<'NFT'
 table inet beryl_vpn {
+ chain clients { }
+ chain guest_in { }
+ chain guest_guard { }
  chain intercept {
   type filter hook prerouting priority -140; policy accept;
+  iifname "br-guest" jump guest_in
   iifname != "br-lan" return
   fib daddr type local return
   ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return
+  jump clients
   meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:12345 meta mark set meta mark | 0x04000000 accept
  }
  chain guard {
   type filter hook forward priority -5; policy accept;
+  iifname "br-guest" jump guest_guard
   iifname "br-lan" meta nfproto ipv6 drop
   iifname "br-lan" ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
  }
  chain protect {
   type filter hook input priority -5; policy accept;
-  iifname != "lo" meta mark & 0x04000000 == 0 meta l4proto { tcp, udp } th dport 12345 drop
+  iifname != "lo" meta mark & 0x04000000 == 0 meta l4proto { tcp, udp } th dport { 12345, 16400-16464 } drop
  }
 }
 NFT
@@ -621,8 +627,9 @@ def persist(names,summary,next_boot):
 API='127.0.0.1:10085'
 
 import beryl_sites as sites
+import beryl_devices as devices
 
-def prepare(cfg,personal=None):
+def prepare(cfg,personal=None,choices=None):
     # Explicit listener survives a complete replacement of routing rules.
     cfg['api']={'listen':API,'tag':'beryl-api','services':['RoutingService']}
     cfg['inbounds']=[{'tag':'health','listen':'127.0.0.1','port':10809,'protocol':'socks','settings':{'auth':'noauth'}},cfg['inbounds'][-1]]
@@ -630,6 +637,7 @@ def prepare(cfg,personal=None):
     if rules[0].get('inboundTag')!=['health']:
         rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'proxy'})
     sites.merge(rules,sites.load() if personal is None else personal)
+    devices.prepare(cfg,devices.config() if choices is None else choices)
     for rule in rules:
         rule.pop('ruleTag',None)
     revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
@@ -690,6 +698,9 @@ def main():
     summary=''
     applied=None
     retry_sites=0
+    usage=devices.history()
+    applied_devices=None
+    choices=devices.config()
     (D/'sites-state').unlink(missing_ok=True)
     wanted=setting('server')
     template=None
@@ -705,7 +716,7 @@ def main():
                     description=re.sub(r'№[0-9]+',lambda _:wanted,description)
                     template=None
                     personal=sites.load()
-                    save('active.json',prepare(cached,personal))
+                    save('active.json',prepare(cached,personal,choices))
                     child=run()
                     for attempt in range(100):
                         if child.poll() is not None:
@@ -715,6 +726,8 @@ def main():
                             break
                         time.sleep(.1)
                     arm()
+                    devices.install(choices)
+                    applied_devices=choices
                     applied=personal
                     save('sites-state',dict(applied=applied))
                     names,summary=oldnames,description
@@ -727,19 +740,27 @@ def main():
             if child and child.poll() is not None:
                 status('Xray остановился',names)
                 sys.exit(1)
+            if child:
+                try: devices.tick(child,usage)
+                except Exception: pass
             if child and time.monotonic()>=retry_sites:
                 try:
                     personal=sites.load()
-                    if personal!=applied:
+                    choices=devices.config()
+                    if personal!=applied or choices!=applied_devices:
                         current=read('active.json')
-                        updated=prepare(read('active.json'),personal)
+                        updated=prepare(read('active.json'),personal,choices)
+                        devices.add_servers(current,updated,rpc)
                         update_live(current,updated['routing'])
+                        devices.install(choices)
+                        applied_devices=choices
                         del current,updated
                         applied=personal
                         save('sites-state',dict(applied=applied))
                 except Exception:
                     retry_sites=time.monotonic()+15
-                    save('sites-state',dict(error=True))
+                    if choices!=applied_devices: save('clients-state',dict(error=True))
+                    if personal!=applied:save('sites-state',dict(error=True))
             if time.monotonic()>=due or refresh.exists():
                 refresh.unlink(missing_ok=True)
                 phase='подписка'
@@ -775,14 +796,15 @@ def main():
                     phase='белый список'
                     status(summary+' · фоновое обновление списков' if child else 'Подключение · '+wanted,names,bool(child and child.poll() is None))
                     personal=sites.load()
+                    choices=devices.config()
                     fast=not child and template is not None
                     if fast:
-                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]),personal)
+                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]),personal,choices)
                         counts=description.split(' · ',2)[-1]
                         db=None
                     else:
                         db=whitelist()
-                        cfg=prepare(config(db,selected),personal)
+                        cfg=prepare(config(db,selected),personal,choices)
                         counts=f"{len(db['domains'])} доменов · {db['addresses']} IP"
 
                     cfg['inbounds'][-1]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
@@ -792,10 +814,11 @@ def main():
                     if child:
                         # Both scheduled and manual refresh preserve the running outbound.
                         phase='применение правил Xray'
+                        devices.add_servers(current,cfg,rpc)
                         changed=update_live(current,cfg['routing'])
                         (D/'next.json').unlink(missing_ok=True)
                         result='правила обновлены' if changed else 'правила без изменений'
-                        if current['outbounds']!=cfg['outbounds']:
+                        if current['outbounds'][0]!=cfg['outbounds'][0]:
                             note=' · новые параметры узла при следующем запуске'
                     else:
                         phase='запуск Xray'
@@ -808,6 +831,8 @@ def main():
                         result='обновлено'
                     phase='маршрутизация'
                     arm()
+                    devices.install(choices)
+                    applied_devices=choices
                     applied=personal
                     save('sites-state',dict(applied=applied))
                     summary=f"Работает · {wanted} · {counts}"
@@ -823,6 +848,8 @@ def main():
                     due=time.monotonic()+60 if interval else float('inf')
             time.sleep(2)
     finally:
+        try: devices.sync()
+        except Exception: pass
         if child and child.poll() is None:
             child.terminate()
             child.wait()
@@ -850,6 +877,258 @@ def resolve(names,choice):
     if choice.isdecimal() and 0<int(choice)<=len(names):
         return next((k for k,i in choices.items() if i==int(choice)-1),'')
     return choice or next(iter(choices),'')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_devices.py" <<'BERYL_FILE'
+"""MAC-based interception, routing and usage for Beryl LAN clients."""
+import json, os, re, time, subprocess as sp, hashlib, gzip, tempfile, fcntl
+from pathlib import Path
+from datetime import date,timedelta
+from beryl_countries import options
+D=Path('/tmp/beryl-vpn')
+P=Path('/etc/beryl')
+LIMIT=64
+BASE=16400
+LAN='br-lan'
+GUEST='br-guest'
+API='127.0.0.1:10085'
+macpat=re.compile('(?:[0-9a-f]{2}:){5}[0-9a-f]{2}')
+def read(p,default):
+    try:return json.loads(p.read_bytes())
+    except (OSError,ValueError):return default
+
+def atomic(p,data):
+    f,tmp=tempfile.mkstemp(dir=p.parent)
+    try:
+        with os.fdopen(f,'wb') as out:
+            out.write(data)
+            if p.parent==P:
+                out.flush()
+                os.fsync(out.fileno())
+        os.replace(tmp,p)
+    finally:Path(tmp).unlink(missing_ok=True)
+
+def write(p,x):
+    atomic(p,json.dumps(x,ensure_ascii=False,separators=(',',':')).encode())
+
+def discover():
+    result={}
+    def add(mac,ip,name='',online=False):
+        mac=mac.lower()
+        if not macpat.fullmatch(mac) or mac=='00:00:00:00:00:00' or int(mac[:2],16)&1:return
+        old=result.get(mac,{})
+        result[mac]=dict(ip=ip,name=name or old.get('name',''),online=online)
+    try:
+        import ipaddress
+        nets=json.loads(sp.check_output(['ip','-j','-4','addr','show','dev',LAN],timeout=2))[0]['addr_info']
+        nets=[ipaddress.ip_interface(a['local']+'/'+str(a['prefixlen'])).network for a in nets]
+        for l in Path('/tmp/dhcp.leases').read_text(errors='replace').splitlines():
+            parts=l.split()
+            if len(parts)<4:continue
+            exp,mac,ip,name=parts[:4]
+            if exp.isdecimal() and int(exp) and int(exp)<time.time():continue
+            if any(ipaddress.ip_address(ip) in n for n in nets):
+                add(mac,ip,'' if name=='*' else re.sub('[^a-zA-Z0-9_.-]','',name)[:63])
+    except Exception:pass
+    for l in Path('/proc/net/arp').read_text().splitlines()[1:]:
+        a=l.split()
+        if len(a)==6 and a[5]==LAN and a[2]=='0x2':add(a[3],a[0],online=True)
+    return result
+
+def config():
+    return read(P/'devices',{})
+
+def catalog():
+    import beryl_health as h
+    try:
+        entries=h.load()
+        return {name:entries[i]['proxy'] for name,i in options([e['name'] for e in entries]).items() if entries[i].get('proxy')}
+    except Exception:return {}
+
+def store(raw):
+    obj=json.loads(raw)
+    if not isinstance(obj,dict) or len(obj)>LIMIT+1:raise ValueError()
+    names=catalog()
+    with (D/'devices.lock').open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX)
+        prev=config()
+        slots=read(D/'slots',[])
+        for mac,value in obj.items():
+            if mac!='guest' and (not macpat.fullmatch(mac) or mac not in slots):raise ValueError()
+            if not isinstance(value,str):raise ValueError()
+            if value not in ('proxy','direct','list') and not (value.startswith('pin:') and (value[4:] in names or value==prev.get(mac))):raise ValueError()
+        if obj!=prev:write(P/'devices',obj)
+    return True
+
+def slots():
+    with (D/'devices.lock').open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX)
+        old=read(D/'slots',[])
+        cur=list(old)
+        for mac in list(config())+list(discover()):
+            if macpat.fullmatch(mac) and mac not in cur and len(cur)<LIMIT:cur.append(mac)
+        if cur!=old:write(D/'slots',cur)
+        return cur
+
+def tag(mac,keys):
+    return 'guest' if mac=='guest' else 'lan'+str(keys.index(mac))
+
+def prepare(cfg,choices):
+    keys=slots()
+    cfg['stats']={}
+    cfg['policy']={'system':{k:True for k in ('statsInboundUplink','statsInboundDownlink','statsOutboundUplink','statsOutboundDownlink')}}
+    cfg['api']['services']=['RoutingService','StatsService','HandlerService']
+    lan=cfg['inbounds'][-1]
+    lan['tag']='other'
+    lan['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
+    cfg['inbounds'][1:1]=[dict(lan,port=BASE+i,tag='lan'+str(i) if i<LIMIT else 'guest') for i in range(LIMIT+1)]
+    cfg['outbounds']=[o for o in cfg['outbounds'] if not o.get('tag','').startswith('pin-')]
+    rules=cfg['routing']['rules']
+    rules[:]=[r for r in rules if not r.get('inboundTag') or r['inboundTag']==['health']]
+    servers=catalog() if any(v.startswith('pin:') for v in choices.values()) else {}
+    used=set()
+    for mac,mode in sorted(choices.items()):
+        if mode=='list':continue
+        dest=mode
+        if mode.startswith('pin:'):
+            proxy=servers.get(mode[4:])
+            dest='block'
+            if proxy:
+                dest='pin-'+hashlib.sha256(json.dumps(proxy,sort_keys=True).encode()).hexdigest()[:20]
+                if dest not in used:cfg['outbounds'].append(dict(proxy,tag=dest))
+                used.add(dest)
+        rules.insert(1,dict(type='field',inboundTag=[tag(mac,keys)],outboundTag=dest))
+
+def add_servers(current,new,rpc):
+    existing={x['tag'] for x in current['outbounds']}
+    for o in new['outbounds']:
+        if not o['tag'].startswith('pin-') or o['tag'] in existing:continue
+        p=D/'device-out.json'
+        write(p,{'outbounds':[o]})
+        try:
+            rpc('ado',str(p))
+            current['outbounds'].append(o)
+            write(D/'active.json',current)
+        finally:p.unlink(missing_ok=True)
+
+def nft(keys,guest,check=False):
+    pre='inet beryl_vpn '
+    commands=['flush chain '+pre+chain for chain in ('clients','guest_in','guest_guard')]
+    def add(chain,rule):commands.append('add rule '+pre+chain+' '+rule)
+    def divert(port):
+        return 'meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:'+str(port)+' meta mark set meta mark | 0x04000000 accept'
+    for i,mac in enumerate(keys):
+        if not macpat.fullmatch(mac) or i>=LIMIT:raise ValueError()
+        add('clients','ether saddr '+mac+' '+divert(BASE+i))
+    if guest:
+        local='{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }'
+        add('guest_in','fib daddr type local return')
+        add('guest_in','ip daddr '+local+' return')
+        add('guest_in',divert(BASE+LIMIT))
+        add('guest_guard','meta nfproto ipv6 drop')
+        add('guest_guard','ip daddr != '+local+' drop')
+    sp.run(['nft']+(['-c'] if check else [])+['-f','-'],input='\n'.join(commands)+'\n',text=True,check=True,timeout=5)
+
+def install(choices):
+    keys=slots()
+    nft(keys,'guest' in choices)
+    write(D/'clients-state',dict(applied=choices,keys=keys))
+
+def state():
+    dev=discover()
+    choices=config()
+    load=read(D/'clients-state',{})
+    known=read(D/'slots',[])
+    for mac in choices:
+        if mac!='guest':dev.setdefault(mac,dict(ip='',name='',online=False))
+    return dict(dev=dev,known=known,modes=choices,servers=list(catalog()),guest=Path('/sys/class/net/'+GUEST).exists(),
+                active=load.get('applied')==choices and (D/'armed').exists(),error=load.get('error',False))
+
+HISTORY=P/'usage.gz'
+def history():
+    data=read(D/'traffic',{})
+    if not data:
+        try:data={'days':json.loads(gzip.decompress(HISTORY.read_bytes()))}
+        except Exception:data={}
+    return data
+
+def sync():
+    days=history().get('days',{})
+    if not days:return
+    data=gzip.compress(json.dumps(days,sort_keys=True,separators=(',',':')).encode(),mtime=0)
+    if not HISTORY.exists() or HISTORY.read_bytes()!=data:atomic(HISTORY,data)
+
+def sample(data,stats,identity,keys,now,today):
+    days=data.setdefault('days',{})
+    day=days.setdefault(today,{})
+    for k in sorted(days)[:-31]:del days[k]
+    prev=data.get('prev',{}) if data.get('id')==identity else {}
+    dt=now-data.get('at',now)
+    delta=[0,0]
+    health=[0,0]
+    for name,val in stats.items():
+        fields=name.split('>>>')
+        if len(fields)!=4 or fields[2]!='traffic':continue
+        side,key,_,flow=fields
+        if side=='inbound':
+            if key.startswith('lan') and key[3:].isdigit() and int(key[3:])<len(keys):label=keys[int(key[3:])]
+            elif key=='health':
+                health[0 if flow=='downlink' else 1]=max(0,val-prev.get(name,0))
+                continue
+            elif key in ('guest','other'):label=key
+            else:continue
+        elif side=='outbound':
+            if key=='direct':label='direct'
+            elif key=='proxy' or key.startswith('pin-'):label='vpn'
+            else:continue
+        else:continue
+        idx=0 if flow=='downlink' else 1
+        diff=val-prev.get(name,0)
+        if diff<0:diff=val
+        if diff:
+            day.setdefault(label,[0,0])[idx]+=diff
+            if side=='outbound':delta[idx]+=diff
+    if 'vpn' in day:
+        for i in (0,1):
+            day['vpn'][i]=max(0,day['vpn'][i]-health[i])
+            delta[i]=max(0,delta[i]-health[i])
+    rate=[int(v/dt) for v in delta] if prev and 0<dt<18 else [0,0]
+    data.update(id=identity,prev=stats,at=now,series=(data.get('series',[])+[rate])[-60:])
+
+def tick(child,data):
+    if time.monotonic()-data.get('attempt',-10)<5:return
+    data['attempt']=time.monotonic()
+    keys=slots()
+    current=read(D/'clients-state',{})
+    if current.get('keys')!=keys and 'applied' in current:install(current['applied'])
+    raw=sp.check_output(['xray','api','statsquery','-s',API,'-t','2'],timeout=4,stderr=sp.DEVNULL)
+    stats={e['name']:int(e.get('value',0)) for e in json.loads(raw).get('stat',[])}
+    sample(data,stats,str(child.pid)+'-'+Path('/proc/%d/stat'%child.pid).read_text().split()[21],keys,time.monotonic(),date.today().isoformat())
+    due=data['at']-data.setdefault('flush',data['at'])>=3600
+    write(D/'traffic',data)
+    if due:
+        sync()
+        data['flush']=data['at']
+
+def report():
+    data=history()
+    days=data.get('days',{})
+    start=date.today()
+    totals={}
+    for n in (1,7,30):
+        period={}
+        for i in range(n):
+            for k,vals in days.get((start-timedelta(days=i)).isoformat(),{}).items():
+                t=period.setdefault(k,[0,0])
+                for j in (0,1):t[j]+=vals[j]
+        totals[str(n)]=period
+    timeline=[]
+    for i in reversed(range(30)):
+        key=(start-timedelta(days=i)).isoformat()
+        day=days.get(key,{})
+        timeline.append([key,sum(day.get('vpn',[])),sum(day.get('direct',[]))])
+    return dict(periods=totals,timeline=timeline,series=data.get('series',[]),fresh=0<=time.monotonic()-data.get('at',-60)<18,
+                first=min(days,default=''),sample=data.get('at',0))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_health.py" <<'BERYL_FILE'
@@ -1082,7 +1361,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.15.1-r1'
+VERSION='1.16.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1845,6 +2124,15 @@ try:
   conn.request('GET','/state',headers=headers)
  else:
   args=json.load(sys.stdin)
+  if args.get('action') in ('devices','devices_save','usage'):
+   import beryl_devices as dev
+   if args['action']=='devices_save':
+    try: dev.store(args.get('sites',''))
+    except Exception:
+     print('{"error":"devices"}')
+     sys.exit()
+   print(json.dumps(dev.report() if args['action']=='usage' else dev.state()))
+   sys.exit()
   if args.get('action','').startswith('ts_'):
    import beryl_ts
    print(json.dumps(beryl_ts.manage(args['action'][3:],args.get('name',''))))
@@ -2258,6 +2546,99 @@ return view.extend({
    E('div',{style:group},[tsBtn('connect','Подключить Tailscale',true),tsBtn('save','Применить настройки',true),btn14('Проверить статус',()=>tsCall('status')),tsBtn('disconnect','Отключить'),tsBtn('disable','Выключить службу'),tsBtn('logout','Выйти из аккаунта')])
   ]);
   Object.values(tsButtons).forEach(b=>b.disabled=true);
+  let active16='',busy16=false,dirty16=false,period16=1,stats16={},device16={},draft16={},signature16='';
+  const devRows=E('div'),devMsg=E('p',{'aria-live':'polite'}),devStatus=E('p'),statRows=E('div');
+  const label16=(k,d)=>k==='guest'?'Гостевая сеть':k==='other'?'Остальные устройства':d?.name||d?.ip||k;
+  const bytes16=n=>{
+   const units=['Б','КиБ','МиБ','ГиБ','ТиБ'];let i=0;
+   while(n>=1024&&i<4){i++;n/=1024}
+   return n.toLocaleString('ru-RU',{maximumFractionDigits:i?2:0})+' '+units[i];
+  };
+  const speeds16=x=>(x*8/1e6).toFixed(2)+' Мбит/с';
+  const save16=btn14('Применить правила',async()=>{
+   if(!dirty16||save16.disabled)return;
+   if(!confirm('Применить выбранные маршруты к новым подключениям? Режим «Напрямую» выводит трафик устройства из VPN.'))return;
+   save16.disabled=true;
+   try{
+    const r=await writeSites('devices_save',JSON.stringify(draft16));
+    if(!r.dev||r.error)throw Error();
+    dirty16=false;signature16='';devMsg.textContent='Правила сохранены.';renderDevices16(r);
+   }catch(e){devMsg.textContent='Не удалось сохранить. Проверьте доступность выбранного сервера.'}
+   finally{save16.disabled=!dirty16}
+  },true);
+  save16.disabled=true;
+  const devicesBox=E('div',{class:'cbi-section'},[E('h3',{},'Маршруты устройств'),devStatus,
+   E('p',{},'По белому списку — обычный режим. «Только VPN» и отдельный сервер отправляют через туннель и сайты белого списка. «Напрямую» обходит VPN. Действует на новые внешние IPv4-соединения TCP и UDP при включённом VPN.'),
+   devRows,E('div',{style:group+';margin:14px 0'},[save16,btn14('Отменить изменения',()=>{dirty16=false;signature16='';devMsg.textContent='';renderDevices16(device16)})]),devMsg,
+   E('small',{},'Привязка по MAC-адресу. Смена частного MAC создаёт новое устройство. Фиксированный сервер не переключается авторезервом. При отсутствии выбранного узла трафик блокируется. Гостевая сеть br-guest управляется и учитывается целиком.')]);
+  function renderDevices16(r){
+   if(!r.dev)return;
+   device16=r;
+   devStatus.textContent=r.error?'Ошибка применения. Повторим автоматически.':!last.enabled?'VPN выключен. Правила применятся при запуске.':r.active?'Правила применены':'Ожидаем применения…';
+   const sig=JSON.stringify([r.modes,r.known,r.servers,r.dev,r.guest]);
+   if(dirty16||sig===signature16)return;
+   signature16=sig;draft16={...r.modes};save16.disabled=true;
+   const rows=[];
+   for(const k of [...Object.keys(r.dev).sort(),'guest']){
+    const guest=k==='guest',d=r.dev[k]||{},selected=r.modes[k]||(guest?'off':'list');
+    const choices=[['list','По белому списку'],['direct','Напрямую'],['proxy','Только VPN · основной'],...r.servers.map(n=>['pin:'+n,'VPN · '+n])];
+    if(guest)choices.unshift(['off','Как в прошивке']);
+    if(!choices.some(x=>x[0]===selected))choices.push([selected,'Нет сервера · '+selected.slice(4)]);
+    const sel=E('select',{'aria-label':'Маршрут · '+label16(k,d),style:'width:100%;max-width:320px;min-width:0'});
+    for(const [v,t] of choices)sel.add(new Option(t,v));
+    sel.value=selected;
+    sel.disabled=!guest&&!r.known.includes(k);
+    sel.onchange=()=>{
+     if(sel.value===(guest?'off':'list'))delete draft16[k];else draft16[k]=sel.value;
+     dirty16=true;save16.disabled=false;devMsg.textContent='Есть несохранённые изменения.';
+    };
+    const meta=guest?(r.guest?'br-guest':'br-guest · сейчас не активна'):[d.ip,k,sel.disabled?'Нет свободного слота или VPN выключен':d.online?'В таблице ARP':'Сохранено'].filter(Boolean).join(' · ');
+    rows.push(E('div',{style:group+';padding:12px 0;border-bottom:1px solid #8884;justify-content:space-between'},[
+     E('div',{style:'flex:1 1 235px;overflow-wrap:anywhere'},[E('strong',{},label16(k,d)),E('div',{},meta)]),sel]));
+   }
+   devRows.replaceChildren(...rows);
+  }
+  const statButtons=[1,7,30].map((n,i)=>btn14(['Сегодня','7 дней','30 дней'][i],()=>{period16=n;renderStats16()}));
+  const statsBox=E('div',{class:'cbi-section'},[E('h3',{},'Статистика трафика'),E('div',{style:group},statButtons),statRows,
+   E('small',{},'Показан трафик Xray при включённом VPN. Служебные запросы через контрольный порт вычитаются. Трафик Tailscale, локальной сети и трафик вне Xray не учитываются. Дни по времени роутера. Сохранение раз в час и при штатной остановке.')]);
+  function renderStats16(){
+   const data=stats16;if(!data.periods)return;
+   statButtons.forEach((b,i)=>{b.className='btn cbi-button'+([1,7,30][i]===period16?' cbi-button-apply':'');b.setAttribute('aria-pressed',String([1,7,30][i]===period16))});
+   const items=data.periods[period16],series=data.series||[],now=data.fresh&&series.length?series[series.length-1]:[0,0];
+   const sum=k=>(items[k]||[0,0]).reduce((a,b)=>a+b,0),total=sum('vpn')+sum('direct');
+   const blue='#3179d7',green='#109779',card=(name,value,color)=>E('div',{style:'flex:1 1 130px;padding:13px;border:1px solid #8884;border-top:3px solid '+color+';border-radius:6px'},[E('small',{},name),E('div',{style:'font-size:1.35em;font-weight:600;margin-top:5px'},value)]);
+   function chart(arr,fmt){
+    const peak=Math.max(1,...arr.map(a=>a[0]+a[1]));
+    return E('div',{style:'height:104px;display:flex;align-items:flex-end;gap:2px;border-bottom:1px solid #8886;margin:10px 0;background:linear-gradient(transparent 49%,#8882 50%,transparent 51%)'},arr.map(a=>E('div',{style:'flex:1;display:flex;flex-direction:column;justify-content:end;height:100%',title:(a[2]||'')+' '+fmt(a[0])+' / '+fmt(a[1])},[0,1].map(i=>E('div',{style:'height:'+100*a[i]/peak+'%;background:'+(i?green:blue)})))));
+   }
+   const rows=[E('p',{},'Начало учёта: '+(data.first||'ожидаем данные')),E('div',{style:group},[card('Всего',bytes16(total),'#888'),card('VPN',bytes16(sum('vpn')),blue),card('Напрямую',bytes16(sum('direct')),green)]),
+    E('h4',{},'Скорость сейчас'),E('div',{style:group},[card('↓ Получено',speeds16(now[0]),blue),card('↑ Отправлено',speeds16(now[1]),green)]),
+    chart(series,speeds16),E('small',{},data.fresh?'Последние 60 измерений · обычно раз в 5 секунд':'Нет свежих данных. Проверьте состояние VPN или дождитесь обновления.')];
+   if(period16>1){
+    const timeline=data.timeline.slice(-period16);
+    rows.push(E('h4',{},'По дням · VPN и напрямую'),chart(timeline.map(a=>[a[1],a[2],a[0]]),bytes16),E('div',{style:group+';justify-content:space-between'},[E('small',{},timeline[0][0]),E('small',{},timeline[timeline.length-1][0])]));
+   }
+   rows.push(E('h4',{},'По устройствам'));
+   const dev=device16.dev||{},keys=Array.from(new Set([...Object.keys(items),...Object.keys(dev)])).filter(k=>!['vpn','direct'].includes(k)).sort((a,b)=>sum(b)-sum(a));
+   for(const k of keys){
+    const x=items[k]||[0,0];
+    rows.push(E('div',{style:'padding:10px 0;border-bottom:1px solid #8884'},[E('div',{style:group+';justify-content:space-between'},[E('strong',{},label16(k,dev[k])),E('span',{},bytes16(sum(k)))]),E('small',{},(k.includes(':')?k+' · ':'')+'↓ '+bytes16(x[0])+' · ↑ '+bytes16(x[1])),E('div',{style:'height:4px;margin-top:6px;background:'+blue+';width:'+Math.min(100,sum(k)*100/Math.max(1,total))+'%'})]));
+   }
+   statRows.replaceChildren(...rows);
+  }
+  async function poll16(){
+   if(!active16||busy16)return;
+   busy16=true;
+   try{
+    if(active16==='Устройства'||!device16.dev){
+     const r=await writeSites('devices','');if(!r.dev)throw Error();renderDevices16(r);
+    }
+    if(active16==='Статистика'){
+     const r=await writeSites('usage','');if(!r.periods)throw Error();stats16=r;renderStats16();
+    }
+   }catch(e){if(active16==='Устройства')devStatus.textContent='Нет ответа службы.';else statRows.textContent='Не удалось загрузить статистику.'}
+   finally{busy16=false}
+  }
   const pages=[
    ['Обзор',[ipBlock,summary,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[row('Сервер',nodes),E('div',{style:group},[test,info]),
@@ -2266,6 +2647,8 @@ return view.extend({
    ['Подписки',[row('Подписка',profiles),row('Название',name),row('Ссылка на подписку (HTTPS)',url),row('Обновление, ч (0 — вручную)',interval)]],
    ['Маршрутизация',[E('p',{},'Белый список идёт напрямую. Остальной внешний трафик IPv4 сети br-lan проходит через VPN. Пересылка IPv6 заблокирована.'),siteSection]],
    ['Диагностика',[diag]],
+   ['Устройства',[devicesBox]],
+   ['Статистика',[statsBox]],
    ['Tailscale',[tsBox]],
    ['Настройки',[updates]]
   ];
@@ -2274,7 +2657,9 @@ return view.extend({
   const vpnActions=E('div',{style:group+';border-top:1px solid #8885;padding-top:12px'},[start,stop,refresh,more]);
   function selectTab(index){
    tsActive=pages[index][0]==='Tailscale';
-   vpnActions.style.display=tsActive?'none':'flex';
+   active16=['Устройства','Статистика'].includes(pages[index][0])?pages[index][0]:'';
+   if(active16)poll16();
+   vpnActions.style.display=tsActive||active16?'none':'flex';
    if(tsActive)tsCall('status');else tsHide();
    panels.forEach((panel,i)=>{
     panel.style.display=i===index?'block':'none';
@@ -2284,6 +2669,7 @@ return view.extend({
   }
   update(data,true);
   selectTab(data.current?0:2);
+  poll.add(poll16,5);
   poll.add(function(){if(tsActive)return tsCall('status')},4);
   poll.add(function(){return state().then(function(s){update(s,false)})},4);
   return E('div',{},[E('h2',{},'Kolynchek VPN'),status,
@@ -2293,7 +2679,7 @@ return view.extend({
 });
 BERYL_FILE
 if [ "$lan" != br-lan ]; then
- for item in root/usr/libexec/beryl-fw root/usr/libexec/beryl.html luci/www/luci-static/resources/view/beryl.js; do
+ for item in root/usr/libexec/beryl_devices.py root/usr/libexec/beryl-fw root/usr/libexec/beryl.html luci/www/luci-static/resources/view/beryl.js; do
   sed -i "s/br-lan/$lan/g" "$W/$item"
  done
 fi
@@ -2315,10 +2701,10 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.15.1-r1'
+logstep 'Начало установки 1.16.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
-for f in settings sites; do
+for f in settings sites devices; do
  if [ -f "/etc/beryl/$f" ]; then sha256sum "/etc/beryl/$f" >>"$W/preserved"; fi
 done
 apk --no-network --allow-untrusted add "$W"/*.apk
