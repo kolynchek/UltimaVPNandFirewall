@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=b0604e4d23d93d74e7fd2f23f5c147149c3f282411c54ef0c9f53fc136fa4047
+sha=eba8bd4c0c80400ba4c335dd68b16f0c8c14cbe063444e42a6d152b40891e6f3
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -146,7 +146,7 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:]==['opkg']
-version='2.2.0-r2'
+version='2.2.1-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -190,7 +190,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.2.0-r2
+pkgver = 2.2.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -204,7 +204,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.2.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.2.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -4088,7 +4088,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.2.0-r2'
+VERSION='2.2.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -4491,6 +4491,61 @@ def xray():
     rules=json.loads(command('xray','api','lsrules','-s',b.API,'-t','5'))['rules']
     return bool(rules),'API отвечает' if rules else 'Нет правил'
 
+def route_probe(domain='',address=b'',inbound='other'):
+    """Unary Xray TestRoute on loopback. Only request the outbound field."""
+    import socket
+    def short(value):
+        if len(value)>127:raise ValueError()
+        return bytes([len(value)])+value
+    def frame(kind,flags,stream,data):
+        return len(data).to_bytes(3,'big')+bytes([kind,flags])+stream.to_bytes(4,'big')+data
+    # Literal HPACK headers for POST, http, :path, :authority, content-type and te.
+    path=b'/xray.app.router.command.RoutingService/TestRoute'
+    headers=(b'\x83\x86\x04'+short(path)+b'\x01'+short(b.API.encode())+
+             b'\x0f\x10'+short(b'application/grpc')+b'\x00\x02te\x08trailers')
+    # RoutingContext: inbound, TCP, optional IP, port 443, optional domain.
+    ctx=b'\x0a'+short(inbound.encode())+b'\x10\x02'
+    if address:ctx+=b'\x22'+short(address)
+    ctx+=b'\x30\xbb\x03'
+    if domain:ctx+=b'\x3a'+short(domain.encode())
+    msg=b'\x0a'+short(ctx)+b'\x12\x08outbound'
+    with socket.create_connection(('127.0.0.1',10085),timeout=2) as sock:
+        sock.sendall(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'+frame(4,0,0,b'')+
+                     frame(1,4,1,headers)+frame(0,1,1,b'\0'+len(msg).to_bytes(4,'big')+msg))
+        data=b''
+        with sock.makefile('rb') as src:
+            for _ in range(24):
+                h=src.read(9)
+                if len(h)!=9 or int.from_bytes(h[:3],'big')>16384:raise ValueError()
+                payload=src.read(int.from_bytes(h[:3],'big'))
+                if h[3]==4 and not h[4]:sock.sendall(frame(4,1,0,b''))
+                if h[3] in (3,7):raise ValueError()
+                if int.from_bytes(h[5:],'big')!=1:continue
+                if h[3]==0:data+=payload
+                if h[4]&1:break
+            else:raise ValueError()
+    # One uncompressed RoutingContext containing only field 12, outboundTag.
+    if len(data)<8 or data[:1]!=b'\0' or int.from_bytes(data[1:5],'big')!=len(data)-5 or data[5:6]!=b'\x62' or data[6]!=len(data)-7:
+        raise ValueError('TestRoute')
+    return data[7:].decode()
+
+def test_live_routes(rows):
+    default=next((r['outboundTag'] for r in reversed(rows) if r.get('network')=='tcp,udp' and not r.get('inboundTag') and not r.get('domain') and not r.get('ip')),None)
+    health_tag=next((r['outboundTag'] for r in rows if r.get('inboundTag')==['health']),None)
+    direct=next((r['ip'][0] for r in rows if r.get('ip') and r['outboundTag']=='direct' and not r.get('inboundTag')),None)
+    if not default or default in ('block','direct') or not health_tag or not direct:
+        return False,'Не найдены обязательные маршруты Xray'
+    try:
+        addr=ipaddress.ip_network(direct,strict=False).network_address.packed
+        for label,expected,params in [
+            ('VPN',default,dict(domain='vpn-test.invalid')),
+            ('DNS-имя','direct',dict(domain='www.ozon.ru')),
+            ('IP','direct',dict(address=addr)),
+            ('служебный',health_tag,dict(domain='vpn-test.invalid',inbound='health'))]:
+            if route_probe(**params)!=expected:return False,'Маршрут Xray не совпадает · '+label
+    except (ValueError,OSError):return False,'Нет корректного ответа Xray TestRoute'
+    return True,'Xray TestRoute · 4 маршрута, TPROXY и таблица 12345'
+
 def routing():
     rules=b.read('active.json')['routing']
     legacy=b.legacy_api()
@@ -4504,7 +4559,7 @@ def routing():
         return False,'Проверьте таблицу 12345'
     if legacy:
         if not rules['rules'] or not b.legacy_health():return False,'Нет правил или ответа Xray'
-        return None,'TPROXY и таблица 12345 работают · Xray без lsrules, сверка недоступна'
+        return test_live_routes(rules['rules'])
     return True,'Xray, TPROXY и таблица 12345'
 
 def youtube():
@@ -17176,7 +17231,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.2.0-r2'
+logstep 'Начало установки 2.2.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
