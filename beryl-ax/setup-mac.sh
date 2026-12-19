@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=7be1eefb17f46932ac356cbc1c8ef67c88da87f8be2cecc426d473570431c376
+sha=e40a4ffb58d84cb5c7aefda37a05fb1f525aff23f10c4edec895bf4083045ab3
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -241,7 +241,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.6.0-r1'
+version='2.7.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -286,7 +286,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.6.0-r1
+pkgver = 2.7.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -300,7 +300,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.6.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.7.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -953,7 +953,7 @@ try:
 except ImportError: pass
 threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
 import beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
-for work in (beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
+for work in (beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
     threading.Thread(target=work,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
@@ -4740,7 +4740,7 @@ def worker():
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_telegram.py" <<'BERYL_FILE'
-"""Outbound-only Telegram notifications. Never log HTTP bodies or request paths."""
+"""Opt-in private commands and Telegram notifications. Never log HTTP bodies or request paths."""
 import json,re,time,http.client,ssl
 from datetime import datetime,timedelta
 from beryl_devices import P,D,read,write
@@ -4769,13 +4769,16 @@ def validate(x,old):
     if not re.fullmatch(r'-?[1-9][0-9]{0,18}',c['chat']) or not re.fullmatch(r'[0-9]{5,16}:[A-Za-z0-9_-]{30,100}',c['token']):raise ValueError()
     zone(c['zone'])
     if c['chat']!=old.get('chat') and old.get('token') and not x.get('token'):raise ValueError()
+    c['commands']=x.get('commands',False)
+    if type(c['commands'])!=bool or c['commands'] and (not c['enabled'] or c['chat'].startswith('-')):raise ValueError()
     return c
-def deliver(c,text,lookup=None):
+def deliver(c,text,lookup=None,poll=None):
     import subprocess as sp
     if not re.fullmatch(r'[0-9]{5,16}:[A-Za-z0-9_-]{30,100}',c.get('token','')):return 'config'
     body=json.dumps(dict(chat_id=c['chat'],text=c['router']+' · '+text))
     if lookup:body=json.dumps(dict(limit=100,timeout=0))
-    method='getUpdates' if lookup else 'sendMessage'
+    if poll is not None:body=json.dumps(dict(offset=poll,limit=10,timeout=0,allowed_updates=['message']))
+    method='getUpdates' if lookup or poll is not None else 'sendMessage'
     config='url = "https://api.telegram.org/bot'+c['token']+'/'+method+'"\ndata-raw = '+json.dumps(body)+'\n'
     cmd=['curl','-q','-s','--max-time','7','--noproxy','','-H','Content-Type: application/json','-K','-']
     if read(P/'settings',{}).get('enabled'):
@@ -4785,6 +4788,7 @@ def deliver(c,text,lookup=None):
         r=sp.run(cmd,input=config.encode(),capture_output=True,timeout=9)
         if r.returncode:return 'network'
         data=json.loads(r.stdout)
+        if poll is not None and data.get('ok') is True:return data['result']
         if lookup and data.get('ok') is True:return match_chat(data.get('result',[]),lookup)
         if data.get('ok') is True:return 'sent'
         return {409:'conflict',401:'token',403:'blocked',400:'chat',429:'limit'}.get(data.get('error_code'),'network')
@@ -4817,13 +4821,13 @@ def manage(action,x):
         if action=='forget':
             CONF.unlink(missing_ok=True);c=DEFAULT
         else:
-            try:c=validate(x,c) if action=='save' else dict(c,enabled=False)
+            try:c=validate(x,c) if action=='save' else dict(c,enabled=False,commands=False)
             except ZoneError:return dict(invalid=True,reason="zone")
             except Exception:return dict(invalid=True)
             write(CONF,c)
         STATE.unlink(missing_ok=True)
         (D/'tg-last').unlink(missing_ok=True)
-    return dict(config={k:c[k] for k in DEFAULT},saved=bool(c.get('token')),pending=len(read(STATE,{}).get('queue',{})),status=read(D/'tg-last',''))
+    return dict(config=dict({k:c[k] for k in DEFAULT},commands=c.get('commands',False)),saved=bool(c.get('token')),pending=len(read(STATE,{}).get('queue',{})),status=read(D/'tg-last',''))
 def label(name):
     # Allow short location labels only. No raw subscription strings.
     if not re.fullmatch(r'[A-Za-zА-Яа-яЁё 🇦-🇿#0-9—_-]{1,48}',name) or re.search('[a-zA-Z0-9_-]{18,}|[0-9]{6}',name):return 'узел из подписки'
@@ -4921,6 +4925,85 @@ def worker():
             retry=time.monotonic()+delay
             write(D/'tg-last',time.strftime('%d.%m %H:%M')+(' · доставлено' if ok else ' · ошибка отправки, повтор в очереди'))
         except Exception:continue
+
+def command(c,session,msg):
+    import beryl_fleet as f,secrets
+    user=msg.get('from',{})
+    chat=msg.get('chat',{})
+    if (chat.get('type')!='private' or user.get('is_bot') is not False or
+        user.get('id')!=chat.get('id') or str(chat.get('id'))!=c['chat'] or
+        'forward_origin' in msg or 'via_bot' in msg or
+        not session['start']<msg.get('date',0)<=time.time() or time.time()-msg['date']>90):return
+    text=msg.get('text','')
+    if not text.startswith('/') or len(text)>80:return
+    nodes={f.digest(v)[:8]:ip for ip,v in read(f.NODES,{}).items()}
+    def ask(key,op,**kw):
+        if read(CONF,{})!=c:raise ValueError()
+        ip=nodes[key]
+        peer=read(f.NODES,{}).get(ip)
+        if not peer or f.digest(peer)[:8]!=key:raise ValueError()
+        return f.call(peer,dict(ip=ip,op=op,**kw))
+    if text=='/status':
+        def line(key,s):
+            return key+' · '+('VPN работает' if s['ready'] else 'VPN не готов')+' · '+label(s.get('server') or '')
+        lines=[line('Центр',f.status(True))]
+        for key in nodes:
+            try:lines.append(line(key,ask(key,'status')))
+            except Exception:lines.append(key+' · нет ответа')
+        return '\n'.join(lines)
+    if text=='/cancel':
+        session.pop('pending',None)
+        return 'Запрос отменён'
+    if text.startswith('/confirm '):
+        pending=session.pop('pending',None)
+        if not pending or pending[0]!=text or time.monotonic()>pending[1]:return 'Подтверждение недействительно'
+        _,_,key,route=pending
+        if key not in nodes:return 'Состав сети изменился'
+        ok=ask(key,'restart',route=route).get('ok')
+        return key+(' · перезапуск VPN принят' if ok else ' · перезапуск отклонён')
+    op,_,key=text.partition(' ')
+    if op not in ('/diag','/result','/restart') or key not in nodes:
+        return '/status — центр и коды соседей\n/diag КОД\n/result КОД\n/restart КОД\n/cancel'
+    s=ask(key,'status')
+    if ('restart' if op=='/restart' else 'diagnose') not in s.get('rights',[]):return 'Нет права на этом роутере'
+    if op=='/diag':
+        return key+(' · запущено, результат /result '+key if ask(key,'diagnose',mode='network').get('ok') else ' · запуск отклонён')
+    if op=='/result':
+        d=ask(key,'progress')['diag']
+        if d.get('running'):return 'Проверка выполняется'
+        if d.get('mode')!='network' or d.get('error'):return 'Нет завершённой сетевой проверки'
+        rows=d.get('rows',[])
+        return key+' · последняя проверка '+d.get('time','')+' · успешно %d/%d'%(sum(v=='ok' for _,v in rows),len(rows))
+    token='/confirm '+secrets.token_hex(8)
+    session['pending']=(token,time.monotonic()+60,key,s['route'])
+    return 'Перезапустить VPN '+key+'? Связь кратко прервётся. За 60 секунд отправьте\n'+token
+
+def batch(c,session,updates):
+    for item in updates:
+        ident=item['update_id']
+        if ident<session['offset']:continue
+        session['offset']=ident+1
+        if read(CONF,{})!=c:return
+        try:reply=command(c,session,item.get('message',{}))
+        except Exception:reply='Не удалось подтвердить результат. Проверьте /status'
+        if reply and read(CONF,{})==c:send(c,reply)
+
+def commands():
+    previous=None
+    while True:
+        time.sleep(5)
+        try:
+            c=read(CONF,{})
+            if not (c.get('commands') and c.get('enabled') and time.time()>1700000000):
+                previous=None
+                continue
+            if previous!=c:
+                previous=c
+                session=dict(start=int(time.time()),offset=0)
+            data=deliver(c,'',poll=session['offset'])
+            if isinstance(data,list):batch(c,session,data)
+            else:time.sleep(55)
+        except Exception:time.sleep(15)
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_ts_ram.py" <<'BERYL_FILE'
@@ -5044,7 +5127,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.6.0-r1'
+VERSION='2.7.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17820,7 +17903,7 @@ return view.extend({
   })]));
   const tgBox30=E('div',{style:box23}),msg30=E('p',{'aria-live':'polite'});
   const input30=(key,type='text')=>E('input',{type,'aria-label':key,autocomplete:'off',style:type==='checkbox'?'':'width:100%;max-width:380px'});
-  const tg30={router:input30('Имя роутера'),token:input30('Токен Telegram','password'),chat:input30('Chat ID'),zone:input30('Часовой пояс'),hour:input30('Время отчёта','time'),enabled:input30('Отправлять уведомления','checkbox')};
+  const tg30={commands:E('input',{type:'checkbox'}),router:input30('Имя роутера'),token:input30('Токен Telegram','password'),chat:input30('Chat ID'),zone:input30('Часовой пояс'),hour:input30('Время отчёта','time'),enabled:input30('Отправлять уведомления','checkbox')};
   const topics30={network:'Интернет и VPN',reserve:'Авторезерв и возврат',daily:'Суточный отчёт',limits:'Лимиты и сроки',updates:'Подписанные обновления'};
   const checks30=Object.fromEntries(Object.keys(topics30).map(k=>[k,E('input',{type:'checkbox'})]));
   let loaded30=false,busy30=false;
@@ -17831,7 +17914,8 @@ return view.extend({
    busy30=true;
    const obj={};
    if(op==='save'){
-    for(const [k,v] of Object.entries(tg30))obj[k]=k==='enabled'?v.checked:v.value.trim();
+    for(const [k,v] of Object.entries(tg30))obj[k]=(k==='enabled'||k==='commands')?v.checked:v.value.trim();
+    if(obj.commands&&(!obj.enabled||!/^\d+$/.test(obj.chat))){msg30.textContent='Для команд включите уведомления и укажите ID личного чата.';busy30=false;return}
     obj.events=Object.keys(checks30).filter(k=>checks30[k].checked);
    }
    const buttons=tgBox30.querySelectorAll('button');
@@ -17849,7 +17933,7 @@ return view.extend({
     if(!r.config)throw Error();
     loaded30=true;
     for(const [k,v] of Object.entries(tg30)){
-     if(k==='enabled')v.checked=r.config.enabled;else v.value=r.config[k]||'';
+     if(k==='enabled'||k==='commands')v.checked=!!r.config[k];else v.value=r.config[k]||'';
     }
     tg30.token.placeholder=r.saved?'Сохранён · пустое поле сохраняет токен':'Токен от BotFather';
     Object.keys(checks30).forEach(k=>checks30[k].checked=r.config.events.includes(k));
@@ -17884,11 +17968,12 @@ return view.extend({
     E('li',{},'Нажмите «Узнать Chat ID» ниже. Роутер разово проверит последние сообщения отдельного бота через Telegram API. В поле Chat ID появится номер чата. Если знаете номер, введите его вручную.'),
     E('li',{},'Отметьте «Отправлять уведомления», нажмите «Сохранить Telegram», затем «Отправить тест».')
    ]),lookup30,lookupNote30]);
-  tgBox30.append(E('h3',{},'Уведомления Telegram'),guide30,E('small',{},'Используйте защищённое подключение к LuCI. Бот не принимает команды управления.'),
+  tgBox30.append(E('h3',{},'Уведомления Telegram'),guide30,E('small',{},'Используйте защищённое подключение к LuCI. Команды по умолчанию выключены.'),
    row('Имя роутера',tg30.router),row('Токен',tg30.token),row('Chat ID',tg30.chat),
    row('Часовой пояс',tg30.zone),E('small',{},'Например Europe/Moscow или Router для времени роутера. Сводка за предыдущий день по часам роутера.'),row('Время отчёта',tg30.hour),
    E('div',{style:group},Object.entries(checks30).map(([k,v])=>E('label',{},[v,' '+topics30[k]]))),
-   E('p',{},[E('label',{},[tg30.enabled,' Отправлять уведомления'])]),msg30,
+   E('p',{},[E('label',{},[tg30.enabled,' Отправлять уведомления'])]),E('p',{},[E('label',{},[tg30.commands,' Принимать команды в личном чате'])]),
+   E('small',{},'Включите только на одном роутере с отдельным ботом. /status покажет коды связанных роутеров. /diag КОД запускает проверку, /result КОД показывает итог, /restart КОД требует подтверждения в течение минуты. /cancel отменяет запрос. Команды доступны владельцу чата.'),msg30,
    E('div',{style:group},[['save','Сохранить Telegram'],['test','Отправить тест'],['status','Обновить статус'],['off','Отключить отправку'],['forget','Удалить токен']].map(([key,title])=>btn14(title,()=>tgCall30(key)))),
    E('small',{},'Для теста включите отправку и сохраните параметры. При работающем VPN бот использует туннель. Изменение настроек очищает очередь. Токен хранится на роутере и не входит в экспорт.'));
   const out31=E('div'),note31=E('p',{'aria-live':'polite'}),key31=E('textarea',{readonly:true,rows:3,style:'width:100%'}),last31=E('p');
@@ -18426,7 +18511,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.6.0-r1'
+logstep 'Начало установки 2.7.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
