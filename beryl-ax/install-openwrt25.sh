@@ -118,7 +118,7 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:]==['opkg']
-version='2.2.1-r1'
+version='2.3.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -162,7 +162,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.2.1-r1
+pkgver = 2.3.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -176,7 +176,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.2.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.3.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -617,6 +617,12 @@ class Panel(HTTPServer):
     def service_actions(self):
         global next_test,health_status
         if finish27():return
+        if (D/'fleet-restart').exists():
+            until=plus.read(D/'fleet-restart',0)
+            (D/'fleet-restart').unlink(missing_ok=True)
+            if time.monotonic()<until and cfg.get('enabled'):
+                (D/'retries').unlink(missing_ok=True)
+                apply()
         beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)),remote_pick)
         # Run the existing locked catalogue worker even when LuCI is closed.
         if time.monotonic()>=self.next_catalog:
@@ -2444,6 +2450,57 @@ def digest(x):
 def config():
     return dict(sites=sites.load(),groups=rules.groups(),profiles=read(P/'settings',{}).get('profiles',{}))
 
+RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot')
+REQUIRED={'diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
+
+def rights(a):
+    if not a:return []
+    if 'rights' in a:return [k for k in RIGHTS if k in a['rights']]
+    return ['diagnose','sync','update']+(['clients','pick'] if a.get('control') else [])
+
+def audit(op,who):
+    import beryl_plus
+    beryl_plus.log('Роутеры · '+who+' · '+op)
+
+def metrics():
+    import os
+    result=dict(alias=read(P/'fleet-name',''),ports={})
+    if not Path('/proc/stat').exists():return result
+    try:
+        v=list(map(int,Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
+        total,idle=sum(v),sum(v[3:5])
+        x,y=read(D/'fleet-cpu',[0,0])
+        write(D/'fleet-cpu',[total,idle])
+        mem={l.split(':')[0]:int(l.split()[1]) for l in Path('/proc/meminfo').read_text().splitlines()}
+        fs=os.statvfs('/overlay' if Path('/overlay').exists() else '/')
+        result.update(cpu=round(100*(1-(idle-y)/(total-x))) if total>x else None,
+            ram=round(100*(1-mem['MemAvailable']/mem['MemTotal'])),flash=round(100*(1-fs.f_bavail/fs.f_blocks)),
+            online=sum(bool(v.get('online')) for v in dev.discover().values()))
+        cfg=Path('/etc/config/uhttpd').read_text()
+        for proto,port in re.findall(r"listen_(https?)\s+['\"]?[^\s'\"]*:(\d+)",cfg):
+            if 0<int(port)<65536:result['ports'].setdefault(proto,int(port))
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError):pass
+    return result
+
+def power(op,route):
+    import beryl_plus
+    lock=beryl_plus.guard('fleet-power.lock',False)
+    if not lock:return dict(problem='Команда уже выполняется')
+    with lock:
+        s=overview()
+        if (route!=s['route'] or s['switching'] or upd.status()['busy'] or read(D/'diag',{}).get('running')
+          or time.monotonic()<read(D/'fleet-cool',0)):
+            return dict(problem='Узел занят или настройки изменились. Обновите сводку.')
+        if op=='restart' and not read(P/'settings',{}).get('enabled'):
+            return dict(problem='VPN выключен')
+        if op=='reboot':
+            subprocess.Popen(['/bin/sh','-c','sleep 4 && /sbin/reboot'],start_new_session=True,
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        elif op=='restart':write(D/'fleet-restart',time.monotonic()+15)
+        else:raise ValueError()
+        write(D/'fleet-cool',time.monotonic()+60)
+    return dict(ok=True)
+
 def overview():
     cfg=read(P/'settings',{})
     state=read(D/'handover',{})
@@ -2451,7 +2508,7 @@ def overview():
     uptime=Path('/proc/uptime')
     release=Path('/etc/openwrt_release')
     version=next((v.split('=',1)[1].strip("'\"") for v in release.read_text().splitlines() if v.startswith('DISTRIB_RELEASE=')),'') if release.exists() else ''
-    return dict(center=22,control=bool(access.get('control')),model=Path('/tmp/sysinfo/model').read_text().strip() if Path('/tmp/sysinfo/model').exists() else '',
+    return dict(center=23,rights=rights(access),control='pick' in rights(access),model=Path('/tmp/sysinfo/model').read_text().strip() if Path('/tmp/sysinfo/model').exists() else '',
                 release=version,uptime=int(float(uptime.read_text().split()[0])) if uptime.exists() else 0,
                 profile=cfg.get('current',''),server=read(D/'status',{}).get('country') or cfg.get('server',''),auto=cfg.get('auto',True),
                 switching=bool(state.get('busy')),route=digest([cfg.get(k) for k in ('current','server','profiles','enabled')]))
@@ -2481,21 +2538,32 @@ def detail():
         pool=targets()
         data['pool']=pool[:120]
         data['total']=len(pool)
+    if 'clients' in data['rights']:
         data['clients']=[dict(name=v['name'][:63],ip=v['ip']) for v in clients if v.get('online')][:64]
     return data
 
-def status():
+def status(local=False):
     c=config()
     days=dev.history().get('days',{})
     usage={k:sum(sum(v.get(k,[])) for v in days.values()) for k in ('vpn','direct')}
     cfg=read(P/'settings',{})
     st=read(D/'status',{})
-    return dict(**overview(),ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
+    extra=metrics()
+    if (local or 'addresses' in rights(read(ACCESS,{}))) and Path('/etc/openwrt_release').exists():
+        import beryl_ip
+        extra.update(enabled=bool(cfg.get('enabled')),message=st.get('message',''))
+        beryl_ip.state(extra)
+        extra.pop('enabled')
+        extra.pop('message')
+    return dict(**extra,**overview(),ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
                 enabled=bool(cfg.get('enabled')),message=st.get('message','') if cfg.get('enabled') else 'VPN выключен')
 
 def execute(x,commit,pick=None):
     op=x['op']
+    if op in REQUIRED and REQUIRED[op] not in rights(read(ACCESS,{})):
+        return dict(problem='Действие запрещено на принимающем роутере')
     if op=='status':return status()
+    if op in ('restart','reboot'):return power(op,x['route'])
     if op=='detail':return detail()
     if op=='progress':return dict(diag=diagnostic(),**overview())
     if upd.status()['busy']:return dict(problem='Идёт обновление')
@@ -2543,7 +2611,9 @@ def tick(commit,pick=None):
     except queue.Empty:return
     try:
         if time.monotonic()>limit or read(ACCESS,{})!=key:raise ValueError()
-        out.put(execute(x,commit,pick))
+        result=execute(x,commit,pick)
+        if x['op'] in REQUIRED:audit(x['op']+(' · отказ' if 'problem' in result else ' · принято'),key['ip'])
+        out.put(result)
     except Exception:out.put(dict(problem='Проверьте параметры, каталоги серверов и доступность обновления'))
 
 def transfer(s,data):
@@ -2615,12 +2685,29 @@ def action(x):
         pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert((P/'cert').read_text())).hexdigest()
         addr=own()
         if addr==ip(x['ip']):raise ValueError()
-        write(ACCESS,dict(ip=x['ip'],hash=digest(token)))
+        write(ACCESS,dict(ip=x['ip'],hash=digest(token),rights=[]))
         return dict(code=' '.join((addr,pin,token)))
-    if op=='control':
+    if op=='rename':
+        name=x['alias'].strip()
+        if len(name)>32 or not name.isprintable() and name:raise ValueError()
+        write(P/'fleet-name',name)
+    elif op=='power':
+        if x['kind'] not in ('restart','reboot'):raise ValueError()
+        result=power(x['kind'],x['route'])
+        if result.get('ok'):audit(x['kind'],'LuCI')
+        return result
+    elif op in ('rights','control'):
         access=read(ACCESS,{})
-        if not access or access['ip']!=x['owner'] or type(x['allow']) is not bool:raise ValueError()
-        write(ACCESS,dict(access,control=x['allow']))
+        if not access or access['ip']!=x['owner']:raise ValueError()
+        if op=='rights':
+            values=x['rights']
+            if not isinstance(values,list) or not set(values)<=set(RIGHTS) or x['revision']!=digest(access):raise ValueError()
+        else:
+            if type(x['allow']) is not bool:raise ValueError()
+            values=[k for k in rights(access) if k not in ('clients','pick')]+(['clients','pick'] if x['allow'] else [])
+        access.pop('control',None)
+        write(ACCESS,dict(access,rights=values))
+        audit('Права изменены',access['ip'])
     elif op=='revoke':ACCESS.unlink(missing_ok=True)
     elif op=='add':
         addr,pin,token=x['code'].split()
@@ -2632,12 +2719,12 @@ def action(x):
         nodes.pop(x['ip'],None)
         write(NODES,nodes)
     elif op!='list':
-        if op not in ('status','check','install','rollback','sync','detail','progress','diagnose','pick'):raise ValueError()
+        if op not in ('status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
         if op=='sync':x['value']=config()[x['kind']]
         return call(nodes[x['ip']],x)
     try:addr=own()
     except Exception:addr=''
-    return dict(local=status(),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
+    return dict(local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_groups.py" <<'BERYL_FILE'
@@ -4060,7 +4147,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.2.1-r1'
+VERSION='2.3.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17002,9 +17089,87 @@ return view.extend({
    catch(e){fleetNote.textContent=e.message||'Нет ответа. Проверьте Tailscale, код и доступ к TCP 9444.'}
    finally{fleetBusy=false}
   }},label);
+  const board23=E('div',{style:'overflow-x:auto;margin:12px 0'}),stamp23=E('small'),names23=new Map();
+  let active23=false,timer23,serial23=0;
+  const keys23={addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
+  function permissions23(a){
+   const alias=E('input',{maxlength:32,placeholder:'Например, Дом',value:a.local.alias||''});
+   const config=E('details',{style:'margin:12px 0'},[E('summary',{style:'cursor:pointer;font-weight:bold'},'Имя и права этого роутера'),
+    E('div',{style:group+';margin:10px 0'},[alias,fleetButton('Сохранить имя',async()=>{await requestFleet({op:'rename',alias:alias.value});await loadFleet()})])]);
+   access22.replaceChildren(config);
+   if(!a.owner)return;
+   const fields={},checks=E('div',{style:'display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px;margin:12px 0'});
+   for(const [key,title] of Object.entries(keys23)){
+    const c=fields[key]=E('input',{type:'checkbox'});c.checked=a.local.rights.includes(key);
+    checks.append(E('label',{},[c,' '+title]));
+   }
+   const preset=(label,value)=>E('button',{class:'btn',type:'button',click:()=>Object.values(fields).forEach(c=>c.checked=value)},label);
+   config.append(E('p',{},'Контроллер '+a.owner+' · наблюдатель видит сводку и результаты проверок. Права меняет только владелец в этой LuCI.'),
+    E('div',{style:group},[preset('Наблюдатель',false),preset('Администратор',true)]),checks,
+    fleetButton('Сохранить права',async()=>{
+     const rights=Object.keys(fields).filter(k=>fields[k].checked);
+     if(!confirm('Сохранить права для '+a.owner+'? '+(rights.map(k=>keys23[k]).join(', ')||'Только наблюдение')))return;
+     await requestFleet({op:'rights',rights,owner:a.owner,revision:a.accessRevision});await loadFleet();
+    }));
+  }
+  function boardRender23(rows){
+   const table=E('table',{style:'width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:left'});
+   const line=(items,head=false)=>{
+    table.append(E('tr',{},items.map(v=>E(head?'th':'td',{style:'padding:10px 12px;border-bottom:1px solid #8884;vertical-align:middle;white-space:nowrap;text-align:left'},[v]))));
+   };
+   const stack=(...values)=>E('div',{},values.map((v,i)=>E('div',{style:i?'font-size:12px;opacity:.82;margin-top:3px':'font-weight:600'},String(v))));
+   line(['Роутер','VPN','IP без VPN / через VPN','CPU / ОЗУ / флеш','Устройств','Действия'],true);
+   for(const [ip,r] of rows){
+    const who=r?.alias||ip||'Этот роутер';
+    if(r)names23.set(ip,who);
+    if(!r){line([stack(names23.get(ip)||ip,ip),'Нет связи','—','—','—','—']);continue}
+    const allowed=k=>!ip||r.rights?.includes(k);
+    const tools=E('div',{style:'display:flex;flex-direction:column;align-items:flex-start;gap:5px'});
+    const proto=location.protocol==='https:'&&r.ports?.https?'https':r.ports?.http?'http':'https';
+    const port=r.ports?.[proto];
+    if(!ip||Number.isInteger(port))tools.append(E('a',{href:(ip?proto+'://'+ip+':'+port:location.origin)+'/cgi-bin/luci/admin/network/beryl',target:'_blank',rel:'noopener noreferrer'},'Открыть LuCI ↗'));
+    for(const kind of ['restart','reboot']){
+     if(!allowed(kind)||kind==='restart'&&!r.enabled)continue;
+     tools.append(fleetButton(keys23[kind],async()=>{
+      if(!confirm(keys23[kind]+' · '+who+' ('+(ip||'этот роутер')+')? '+(kind==='reboot'?'Связь прервётся на несколько минут.':'VPN кратковременно прервётся.')))return;
+      await requestFleet(ip?{op:kind,ip,route:r.route}:{op:'power',kind,route:r.route});
+      fleetNote.textContent=who+' · команда принята. Дождитесь восстановления связи.';
+     }));
+    }
+    const percent=n=>n==null?'—':n+'%';
+    line([stack(who,ip&&r.alias?ip:'OpenWrt '+r.release,r.update.version),
+     stack(r.switching?'Переключение…':!r.enabled?'Выключен':r.ready?r.server||'Работает':'Не готов',r.profile||'—'),
+     allowed('addresses')?stack(displayIP(r.wan_ip),!r.enabled?'Выключен':displayIP(r.vpn_ip)):'Скрыты',
+     stack([r.cpu,r.ram,r.flash].map(percent).join(' / '),Math.floor(r.uptime/3600)+' ч '+Math.floor(r.uptime/60)%60+' мин'),String(r.online??'—'),tools]);
+   }
+   board23.replaceChildren(table);
+   stamp23.textContent='Сводка на '+new Date().toLocaleTimeString()+' · автообновление каждые 30 с';
+  }
+  function schedule23(){
+   clearTimeout(timer23);
+   if(!active23)return;
+   timer23=setTimeout(async()=>{
+    if(!active23||!board23.isConnected)return;
+    if(document.hidden||fleetBusy){schedule23();return}
+    const id=++serial23;
+    try{
+     const a=await requestFleet({op:'list'}),rows=[['',a.local]];
+     for(const ip of a.nodes){
+      if(id!==serial23||!active23)return;
+      try{rows.push([ip,await requestFleet({op:'status',ip})])}catch(e){rows.push([ip,null])}
+     }
+     if(id===serial23&&active23){boardRender23(rows);total23(rows)}
+    }catch(e){stamp23.textContent='Не удалось обновить таблицу. Показаны предыдущие данные.'}
+    finally{if(id===serial23)schedule23()}
+   },30000);
+  }
+  function total23(rows){
+   const ok=rows.map(v=>v[1]).filter(Boolean),sum=k=>trafficFleet(ok.reduce((s,r)=>s+r.usage[k],0));
+   fleetTotal.textContent='Доступно '+ok.length+' из '+rows.length+' · до 365 дней · VPN '+sum('vpn')+' · напрямую '+sum('direct');
+  }
   const access22=E('div');
   function center22(card,ip,r){
-   if(r.center!==22){card.append(E('p',{},'Для управления обновите узел до 2.2.0'));return}
+   if(!(r.center>=22)){card.append(E('p',{},'Для управления обновите узел до 2.2.0'));return}
    const status=E('p'),box=E('div'),tools=E('div',{style:group});
    const show=s=>status.textContent=[s.model,'OpenWrt '+s.release,'В сети '+Math.floor(s.uptime/3600)+' ч '+Math.floor(s.uptime/60)%60+' мин',s.profile,s.server,s.switching?'Переключение…':r.ready?'VPN работает':'VPN не готов','Авторезерв '+(s.auto?'вкл':'выкл')].filter(Boolean).join(' · ');
    show(r);card.append(status,tools,box);
@@ -17028,10 +17193,12 @@ return view.extend({
    tools.append(fleetButton('Управление',async()=>{
     const s=await requestFleet({op:'detail',ip});show(s);render(s.diag);
     box.replaceChildren(E('p',{},'Устройств в сети · '+s.online));
-    if(!s.control){box.append(E('p',{},'Для выбора сервера и просмотра устройств разрешите доступ во вкладке «Роутеры» на '+ip));return}
-    const clients=E('details',{},[E('summary',{},'Подключённые устройства · '+s.clients.length)]);
-    for(const c of s.clients)clients.append(E('p',{},(c.name||'Без имени')+' · '+c.ip));
-    box.append(clients);
+    if(s.clients){
+     const clients=E('details',{},[E('summary',{},'Подключённые устройства · '+s.clients.length)]);
+     for(const c of s.clients)clients.append(E('p',{},(c.name||'Без имени')+' · '+c.ip));
+     box.append(clients);
+    }
+    if(!s.control){box.append(E('p',{},'Выбор сервера отключён владельцем'));return}
     if(!s.pool.length){box.append(E('p',{},'Обновите каталог подписок на получателе'));return}
     const list=E('select',{style:'max-width:100%'});
     s.pool.forEach(([p,n],i)=>{list.add(new Option(n+' · '+p,String(i),false,p===s.profile&&n===s.server))});
@@ -17043,22 +17210,19 @@ return view.extend({
     })]));
     if(s.total>s.pool.length)box.append(E('p',{},'Показано '+s.pool.length+' из '+s.total));
    }));
-   for(const [mode,label] of [['quick','Быстрая проверка'],['network','Проверить сеть']])
+   if(!r.rights||r.rights.includes('diagnose'))for(const [mode,label] of [['quick','Быстрая проверка'],['network','Проверить сеть']])
     tools.append(fleetButton(label,async()=>{
      await requestFleet({op:'diagnose',ip,mode});render({mode,running:true});
     }));
   }
   const trafficFleet=n=>(n/1048576).toFixed(1)+' МиБ';
   async function loadFleet(){
+   ++serial23;clearTimeout(timer23);schedule23();
    const a=await requestFleet({op:'list'});
    fleetInfo.textContent='Мой адрес · '+(a.ip||'Tailscale недоступен')+' · '+(a.owner?'Управляет '+a.owner:'Входящее управление выключено');
-   access22.replaceChildren();
-   if(a.owner)access22.append(fleetButton(a.local.control?'Запретить выбор сервера и скрыть устройства':'Разрешить выбор сервера и просмотр устройств',async()=>{
-    if(!confirm((a.local.control?'Отозвать у ':'Предоставить ')+a.owner+' доступ к выбору VPN и списку устройств этого роутера?'))return;
-    await requestFleet({op:'control',allow:!a.local.control,owner:a.owner});await loadFleet()
-   }));
+   permissions23(a);
    fleetRows.replaceChildren();fleetTargets=[];
-   let vpn=0,direct=0,count=0;
+   const rows=[];
    for(const ip of ['',...a.nodes]){
     const card=E('div',{style:'padding:12px;border:1px solid #8885;border-radius:8px;margin-bottom:10px'});
     fleetRows.append(card);
@@ -17066,30 +17230,31 @@ return view.extend({
     if(ip)buttons.append(fleetButton('Забыть',async()=>{if(confirm('Убрать '+ip+' из списка?')){await requestFleet({op:'remove',ip});await loadFleet()}}));
     let r;
     try{r=ip?await requestFleet({op:'status',ip}):a.local}
-    catch(e){card.append(E('strong',{},ip+' · нет связи'),buttons);continue}
+    catch(e){rows.push([ip,null]);card.append(E('strong',{},ip+' · нет связи'),buttons);continue}
     const u=r.update,c=r.counts;
-    count++;vpn+=r.usage.vpn;direct+=r.usage.direct;
+    rows.push([ip,r]);
     card.append(E('strong',{},(ip||'Этот роутер')+' · '+u.version),E('p',{},r.message),
      E('p',{},'VPN '+trafficFleet(r.usage.vpn)+' · напрямую '+trafficFleet(r.usage.direct)+' · доменов '+c.sites+' · подписок '+c.profiles+' · групп '+c.groups));
     center22(card,ip,r);
     if(!ip)continue;
     const mark=E('input',{type:'checkbox'});
-    fleetTargets.push({ip,u,mark});
+    if(r.rights&&!r.rights.includes('update'))mark.disabled=true;
+    else fleetTargets.push({ip,u,mark});
     card.append(E('label',{},[mark,' В очередь обновления · '+(u.busy?'занят':u.latest||'версия не проверена')]));
-    for(const [kind,title] of [['sites','Заменить личный список'],['profiles','Добавить подписки'],['groups','Заменить группы сайтов']]){
+    if(!r.rights||r.rights.includes('sync'))for(const [kind,title] of [['sites','Заменить личный список'],['profiles','Добавить подписки'],['groups','Заменить группы сайтов']]){
      buttons.append(fleetButton(title,async()=>{
       if(!confirm(title+' на '+ip+' данными этого роутера? Будет передано записей — '+a.local.counts[kind]+'.'))return;
       await requestFleet({op:'sync',ip,revision:r.revision,kind});await loadFleet();
       fleetNote.textContent='Сохранено. Для применения маршрутов перезапустите VPN на получателе.';
      }));
     }
-    if(u.previous)buttons.append(fleetButton('Откат до '+u.previous,async()=>{
+    if(u.previous&&!mark.disabled)buttons.append(fleetButton('Откат до '+u.previous,async()=>{
      if(!confirm('Откатить '+ip+' до '+u.previous+'? В версиях до 2.0 удалённая панель недоступна.'))return;
      await requestFleet({op:'rollback',ip,target:u.previous,version:u.version});fleetNote.textContent='Откат запрошен. Проверьте версию в LuCI получателя.';
     }));
     card.append(buttons);
    }
-   fleetTotal.textContent='Доступно '+count+' из '+(1+a.nodes.length)+' · до 365 дней · VPN '+trafficFleet(vpn)+' · напрямую '+trafficFleet(direct);
+   total23(rows);boardRender23(rows);schedule23();
   }
   async function rollout(){
    const list=fleetTargets.filter(x=>x.mark.checked);
@@ -17118,12 +17283,12 @@ return view.extend({
    }
    await loadFleet();fleetNote.textContent=fleetStop?'Очередь остановлена':'Очередь завершена';
   }
-  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),fleetInfo,access22,fleetTotal,fleetNote,E('div',{style:group},[
+  fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
    fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
-   E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Он сможет запускать диагностику, менять списки, добавлять подписки, устанавливать обновления и выполнять откат. Новый код отменяет прежний.'),
+   E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
     if(!confirm('Разрешить управление с '+owner.value+'?'))return;
     secret.value=(await requestFleet({op:'grant',ip:owner.value.trim()})).code;secret.style.display='block';await loadFleet()
@@ -17147,7 +17312,8 @@ return view.extend({
   function selectTab(index){
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
-   if(pages[index][0]==='Роутеры'&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
+   active23=pages[index][0]==='Роутеры';if(!active23){++serial23;clearTimeout(timer23)}
+   if(active23&&!fleetBusy)loadFleet().catch(()=>fleetNote.textContent='Ошибка чтения сводки');
    else{secret.value='';secret.style.display='none'}
    tsActive=pages[index][0]==='Tailscale';
    active16=['Устройства','Статистика'].includes(pages[index][0])?pages[index][0]:'';
@@ -17203,7 +17369,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.2.1-r1'
+logstep 'Начало установки 2.3.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
