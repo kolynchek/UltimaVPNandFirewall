@@ -213,7 +213,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.5.3-r1'
+version='2.6.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +258,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.5.3-r1
+pkgver = 2.6.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +272,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.5.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.6.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -2907,8 +2907,8 @@ def digest(x):
 def config():
     return dict(sites=sites.load(),groups=rules.groups(),profiles=read(P/'settings',{}).get('profiles',{}))
 
-RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule','exit')
-REQUIRED={'preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
+RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule','exit','quality')
+REQUIRED={'quality26':'quality','preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
 
 def rights(a):
     if not a:return []
@@ -3035,10 +3035,34 @@ def status(local=False):
     return dict(sync24=True,**extra,**overview(),ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
                 enabled=bool(cfg.get('enabled')),message=st.get('message','') if cfg.get('enabled') else 'VPN выключен')
 
+def quality26(days):
+    import beryl_link as link
+    if type(days)!=int or days not in (1,7,30):raise ValueError()
+    now=int(time.time())
+    allowed={tuple(k) for k in targets()}
+    current=read(P/'quality-provider','')
+    buckets={current:[]}
+    for r in link.history(now):
+        if r[0]<=now//link.DAY-days or tuple(r[1:3]) not in allowed:continue
+        buckets.setdefault(r[12] if len(r)>12 else '',[]).append(r)
+    result=[]
+    left=80
+    for provider,items in buckets.items():
+        rows=link.aggregate(items)
+        for row in rows:
+            if not left:break
+            # Only display labels and numeric summaries, never catalogue entries.
+            if any(not isinstance(v,str) or len(v)>64 or re.search(r'[:/@?#]|[A-Za-z0-9_-]{28,}',v) for v in (row['profile'],row['name'],provider)):continue
+            row['network']=provider
+            result.append(row)
+            left-=1
+    return dict(rows=result,provider=current,truncated=not left)
+
 def execute(x,commit,pick=None,patch=None):
     op=x['op']
     if op in REQUIRED and REQUIRED[op] not in rights(read(ACCESS,{})):
         return dict(problem='Действие запрещено на принимающем роутере')
+    if op=='quality26':return quality26(x['days'])
     if op=='status':return status()
     if op in ('restart','reboot'):return power(op,x['route'])
     if op=='detail':return detail()
@@ -3169,6 +3193,12 @@ def action(x):
     op=x['op']
     nodes=read(NODES,{})
     import beryl_sync,beryl_exit
+    if op=='provider26':
+        value=x['provider'].strip()
+        if not re.fullmatch(r'[\w .()+-]{0,32}',value) or re.search(r'[a-zA-Z0-9_-]{28,}',value):raise ValueError()
+        write(P/'quality-provider',value)
+        return dict(ok=True)
+    if op=='quality26' and not x.get('ip'):return quality26(x['days'])
     if op=='reserve25':return beryl_exit.configure(x,nodes)
     if op in ('preview24','apply24','undo24','stop24','dns24'):
         return beryl_sync.action(x,nodes)
@@ -3212,13 +3242,13 @@ def action(x):
         nodes.pop(x['ip'],None)
         write(NODES,nodes)
     elif op!='list':
-        if op not in ('status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
+        if op not in ('quality26','status','check','install','rollback','sync','detail','progress','diagnose','pick','restart','reboot'):raise ValueError()
         if op=='sync':x['value']=config()[x['kind']]
         return call(nodes[x['ip']],x)
     try:addr=own()
     except Exception:addr=''
     plans={k:dict(keys=v['keys'],message=read(D/('sync-'+k),'Включено')) for k,v in beryl_sync.plans().items() if k in nodes}
-    return dict(exit25=beryl_exit.info(),plans=plans,retries=read(P/'dns-retries',1),local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
+    return dict(provider=read(P/'quality-provider',''),exit25=beryl_exit.info(),plans=plans,retries=read(P/'dns-retries',1),local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_groups.py" <<'BERYL_FILE'
@@ -3703,9 +3733,10 @@ def record(profile,name,result):
     with guard('rank.lock'):
         rows=history(now)
         k=[now//DAY,profile,name]
-        r=next((r for r in reversed(rows) if r[:3]==k),None)
+        provider=read(P/'quality-provider','')
+        r=next((r for r in reversed(rows) if r[:3]==k and (r[12] if len(r)>12 else '')==provider),None)
         if r is None:
-            r=k+[0]*9
+            r=k+[0]*9+[provider]
             rows.append(r)
         r[3]+=1;r[4]+=int(result['ok'])
         for index,field in [(5,'ms'),(7,'speed'),(9,'delay')]:
@@ -3717,8 +3748,11 @@ def record(profile,name,result):
         if time.monotonic()-read(D/'rank-sync',-4000)>3600:flush(rows)
 
 def ranking():
+    return aggregate(history(int(time.time())))
+
+def aggregate(rows):
     totals={}
-    for r in history(int(time.time())):
+    for r in rows:
         k=tuple(r[1:3])
         v=totals.setdefault(k,[0]*9)
         for i in range(8):v[i]+=r[3+i]
@@ -4982,7 +5016,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.5.3-r1'
+VERSION='2.6.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17985,7 +18019,7 @@ return view.extend({
   }},label);
   const board23=E('div',{style:'overflow-x:auto;margin:12px 0'}),stamp23=E('small'),names23=new Map();
   let active23=false,timer23,serial23=0;
-  const keys23={exit:'Резервный выход TCP через мой VPN',schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
+  const keys23={quality:'История качества',exit:'Резервный выход TCP через мой VPN',schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
   const fields24={sites:'Личный белый список',groups:'Группы маршрутизации',profiles:'Подписки · только добавление',reserve:'Авторезерв и переход между подписками',dns:'Повторы проверки DNS',protection:'Защита VPN'};
   const names24=keys=>keys.map(k=>fields24[k]).join(', ');
   function sync24(card,ip,r,a){
@@ -18028,10 +18062,51 @@ return view.extend({
     await requestFleet({op:'undo24',ip,id:r.undo});await loadFleet();fleetNote.textContent='Предыдущие настройки восстановлены.';
    }));
   }
+  const view26=E('div',{style:'overflow-x:auto','aria-live':'polite'}),days26=E('select',{'aria-label':'Период качества'});
+  for(const [d,n] of [[1,'Сегодня'],[7,'7 дней'],[30,'30 дней']])days26.add(new Option(n,String(d),false,d===7));
+  days26.onchange=()=>view26.replaceChildren();
+  async function compare26(){
+   const days=Number(days26.value),a=await requestFleet({op:'list'});
+   const wrap=E('div');
+   view26.replaceChildren(E('p',{},'Собираем историю…'));
+   for(const ip of ['',...a.nodes]){
+    const name=ip?(names23.get(ip)||ip):(a.local.alias||'Этот роутер');
+    let data;
+    try{data=await requestFleet({op:'quality26',days,ip})}
+    catch(e){wrap.append(E('p',{},name+' · '+(e.message||'Нет ответа')));continue}
+    const groups=new Map([[data.provider,[]]]);
+    for(const row of data.rows){
+     if(!groups.has(row.network))groups.set(row.network,[]);
+     groups.get(row.network).push(row);
+    }
+    for(const [provider,rows] of groups){
+     wrap.append(E('h4',{},name+' · '+(provider||'Без метки сети')+(provider!==data.provider?' · архив':'')));
+     if(!rows.length){wrap.append(E('p',{},'Нет замеров. На этом роутере откройте «Серверы» → «Проверить все серверы».'));continue}
+     const winner=rows.find(x=>x.count>=3&&x.success>=80&&x.ms!=null&&Date.now()/1000-x.last<7*86400);
+     wrap.append(E('p',{},winner?'Рекомендация · '+winner.name+' · '+winner.profile+' · '+winner.score+' из 100':'Пока недостаточно свежих успешных замеров для рекомендации.'));
+     const table=E('table',{style:'width:100%;font-variant-numeric:tabular-nums'});
+     const line=(values,head=false)=>table.append(E('tr',{},values.map(v=>E(head?'th':'td',{style:'text-align:left;padding:7px 10px;border-bottom:1px solid #8884;white-space:nowrap'},String(v??'—')))));
+     line(['Сервер','Подписка','Успех, %','Пинг, мс','Мбит/с','Замеры','Баллы','Последний замер'],true);
+     for(const x of rows)line([x.name,x.profile,x.success,x.ms,x.speed,x.count,x.score,new Date(x.last*1000).toLocaleString('ru-RU')]);
+     wrap.append(table);
+    }
+    if(data.truncated)wrap.append(E('small',{},'Показано до 80 строк на роутер.'));
+   }
+   if(Number(days26.value)===days)view26.replaceChildren(wrap);
+  }
+  const quality26=E('details',{style:box23},[E('summary',{style:'cursor:pointer;font-weight:bold'},'Качество серверов по роутерам'),
+   E('p',{},'Сравнение сохранённых замеров по дням UTC. Название сети задаётся в «Имя и права». Для соседа требуется право «История качества».'),
+   E('div',{style:group},[days26,fleetButton('Сравнить серверы',compare26)]),
+   E('p',{},'Рейтинг учитывает успешность, пинг и скорость короткой загрузки. Для рекомендации нужны от 3 проверок, успех от 80%, пинг и замер за последнюю неделю. Выбор сервера остаётся за вами.'),
+   view26]);
   function permissions23(a){
    const alias=E('input',{maxlength:32,placeholder:'Например, Дом',value:a.local.alias||''});
    const config=E('details',{style:'margin:12px 0'},[E('summary',{style:'cursor:pointer;font-weight:bold'},'Имя и права этого роутера'),
     E('div',{style:group+';margin:10px 0'},[alias,fleetButton('Сохранить имя',async()=>{await requestFleet({op:'rename',alias:alias.value});await loadFleet()})])]);
+   const network=E('input',{maxlength:32,placeholder:'Название провайдера',value:a.provider||''});
+   config.append(E('div',{style:group},[network,fleetButton('Сохранить метку сети',async()=>{
+    await requestFleet({op:'provider26',provider:network.value});view26.replaceChildren();await loadFleet()
+   })]),E('p',{},'Метка применяется к новым замерам. При смене провайдера измените её вручную.'));
    access22.replaceChildren(config);
    const attempts=E('select');
    for(let n=1;n<=3;n++)attempts.add(new Option(String(n),String(n),false,n===a.retries));
@@ -18240,7 +18315,7 @@ return view.extend({
   fleet.append(E('h3',{},'Центр управления роутерами · Tailscale'),E('p',{},'Здесь можно наблюдать за другими роутерами и управлять ими через Tailscale. Для одного роутера привязка не требуется.'),fleetTotal,stamp23,board23,fleetNote,fleetInfo,access22,E('div',{style:group},[
    fleetButton('Обновить сводку',loadFleet),fleetButton('Обновить выбранные по очереди',rollout),
    E('button',{type:'button',class:'btn',click:()=>{fleetStop=true}},'Остановить после текущего')]),
-   fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
+   quality26,fleetRows,E('h4',{},'Добавить управляемый роутер'),E('p',{},'На другом роутере разрешите доступ для моего адреса. Вставьте полученный код здесь. Храните код в секрете.'),
    E('div',{style:group},[pair,fleetButton('Добавить роутер',async()=>{await requestFleet({op:'add',code:pair.value});pair.value='';await loadFleet()})]),
    E('h4',{},'Разрешить управление этим роутером'),E('p',{},'Укажите Tailscale IPv4 доверенного контроллера. Новая связь разрешает только наблюдение. Дополнительные права выдаются выше. Новый код отменяет прежний.'),
    E('div',{style:group},[owner,fleetButton('Выдать код',async()=>{
@@ -18323,7 +18398,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.5.3-r1'
+logstep 'Начало установки 2.6.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
