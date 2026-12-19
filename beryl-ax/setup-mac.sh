@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=3a32a127c101389e646d9e55cd2708b55151140f89203b1dd9b7ad7f67bc3b76
+sha=935ddbec721dd8e71a82e03b1db0625f37ec8c2a5fc25aab5b454e5f3e9a56fc
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -109,7 +109,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.17.3-r1
+pkgver = 1.17.4-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -123,7 +123,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.17.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.17.4-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1485,7 +1485,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.17.3-r1'
+VERSION='1.17.4-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -2164,8 +2164,7 @@ def manage(action,raw):
         except OSError: pass
         try: result['boot']=run('uci','-q','get','tailscale.settings.enabled')=='1' and sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)==0
         except sp.SubprocessError: result['boot']=False
-        try: result['recovery']=(DIR/'ts-recovery').read_text()
-        except OSError: pass
+        result['history']=journal().get('events',[])
         if Path('/var/run/tailscale/tailscaled.sock').exists():
             try: result.update(read())
             except Exception: result['state']='Unavailable'
@@ -2199,6 +2198,7 @@ def enable(flag):
     if not flag: run(INIT,'stop',timeout=15)
 
 def work(action,settings):
+    if action in ('disconnect','logout','disable'):record(None,time.monotonic())
     if action=='disable':
         enable(False)
         return
@@ -2225,21 +2225,62 @@ def work(action,settings):
             current=read()
             if not current['login'] and current['state'] not in ('Running','NeedsMachineAuth'): raise
 
-if __name__=='__main__':
-    try: work(sys.argv[1],json.loads(sys.argv[2]))
-    except Exception: write_msg('Команда Tailscale не выполнена. Проверьте подключение к интернету и настройки службы GL.iNet.')
-
 # The panel runs independently of the Xray worker, including when VPN is off.
-def needs_recovery():
-    if not all(Path(f).is_file() for f in (INIT,CLI[0])):return False
-    if run('uci','-q','get','tailscale.settings.enabled')!='1':return False
-    run(INIT,'enabled')
+HISTORY=Path('/etc/beryl/ts-history.json')
+try:BOOT=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+except OSError:BOOT=str(os.getpid())
+
+def journal():
     try:
-        s=read()
-    except (sp.SubprocessError,ValueError,OSError):
-        return True
-    if not s['wanted'] or s['login']:return False
-    return s['state'] in ('Starting','NoState') or (s['state']=='Running' and s['connected'] is False)
+        data=json.loads(HISTORY.read_bytes())
+        if isinstance(data,dict) and isinstance(data.get('events'),list):return data
+    except (OSError,ValueError):pass
+    return {'events':[]}
+
+def save_history(data):
+    from beryl_devices import write
+    write(HISTORY,data)
+
+def problem():
+    if not all(Path(f).is_file() for f in (INIT,CLI[0])):return None
+    if run('uci','-q','get','tailscale.settings.enabled')!='1':return None
+    if sp.call([INIT,'enabled'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)!=0:return None
+    try:s=read()
+    except (sp.SubprocessError,ValueError,OSError):return 'Служба не отвечает'
+    if not s['wanted'] or s['login']:return None
+    if s['state'] in ('Starting','NoState'):return 'Подключение не завершилось'
+    if s['state']=='Running':
+        if s['connected'] is True:return ''
+        if s['connected'] is False:return 'Нет связи с Tailscale'
+    return None
+
+def needs_recovery():
+    return bool(problem())
+
+def record(reason,now,restarted=False):
+    data=journal()
+    pending=data.get('pending')
+    if reason is None:
+        if pending:
+            del data['pending']
+            save_history(data)
+        return
+    if reason:
+        if not pending:
+            pending=data['pending']=dict(start=int(time.time()),tick=now,boot=BOOT,reason=reason,restarts=0)
+        elif not restarted:return
+        if restarted:pending['restarts']+=1
+    elif pending:
+        end=int(time.time())
+        elapsed=now-pending['tick'] if pending['boot']==BOOT else end-pending['start']
+        seconds=max(0,round(elapsed))
+        def stamp(t):return time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(t))
+        event=dict(start=stamp(end-seconds),end=stamp(end),seconds=seconds,
+                   reason=pending['reason'],restarts=pending['restarts'])
+        data['events']=([event]+data['events'])[:100]
+        del data['pending']
+    else:return
+    save_history(data)
 
 class Recovery:
     def __init__(self):
@@ -2249,13 +2290,21 @@ class Recovery:
         self.healthy=0
 
     def check(self,now,wan):
-        if not needs_recovery():
+        reason=problem()
+        available=not reason or wan()
+        guard=lock()
+        if not guard:return
+        with guard:
+            if reason and not needs_recovery():return
+            try:record(reason if available else 'Нет доступа к интернету',now)
+            except OSError:pass
+        if not reason:
             self.failures=0
             self.healthy+=1
             if self.healthy>=10:self.delay=180
             return
         self.healthy=0
-        if now<self.retry or not wan():
+        if now<self.retry or not available:
             self.failures=0
             return
         self.failures+=1
@@ -2268,7 +2317,7 @@ class Recovery:
             self.retry=now+self.delay
             self.delay=min(1800,self.delay*2)
             run(INIT,'restart',timeout=30)
-            (DIR/'ts-recovery').write_text(time.strftime('%d.%m %H:%M:%S'))
+            record(reason,now,restarted=True)
             sp.run(['logger','-t','beryl','Tailscale recovery: service restarted'],timeout=3)
 
 def watchdog():
@@ -2278,6 +2327,10 @@ def watchdog():
         time.sleep(30)
         try:recovery.check(time.monotonic(),internet)
         except Exception:recovery.failures=0
+
+if __name__=='__main__':
+    try: work(sys.argv[1],json.loads(sys.argv[2]))
+    except Exception: write_msg('Команда Tailscale не выполнена. Проверьте подключение к интернету и настройки службы GL.iNet.')
 BERYL_FILE
 mkdir -p "$W/luci/usr/libexec/rpcd"
 cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
@@ -2675,6 +2728,8 @@ return view.extend({
    disable:'Остановить Tailscale и выключить его автозапуск? Данные входа останутся на роутере.'
   };
   function tsHide(){tsLink='';tsLogin.replaceChildren()}
+  const tsHistory=E('div',{style:'max-height:300px;overflow:auto'});
+  let tsSignature='';
   function tsDraw(s){
    if(!tsActive)return;
    const labels={Disabled:'Выключен',Missing:'Пакет Tailscale не установлен',NeedsLogin:'Требуется вход',NeedsMachineAuth:'Подтвердите устройство в консоли Tailscale',Running:'Подключён',Stopped:'Отключён',Starting:'Подключение…',NoState:'Запуск…',Unavailable:'Служба не отвечает'};
@@ -2685,7 +2740,22 @@ return view.extend({
     tsName.value=s.name;tsDns.checked=s.dns;tsRoutes.checked=s.routes;tsShield.checked=s.shield;tsDirty=false;tsReload=false;
    }
 
-   tsNote.textContent=[s.message,s.recovery?'Автоперезапуск службы · '+s.recovery:''].filter(Boolean).join(' · ');
+   const events=s.history||[];
+   tsNote.textContent=[s.message,events.length?'Последнее восстановление · '+events[0].end:''].filter(Boolean).join(' · ');
+   if(tsSignature!==JSON.stringify(events)){
+    tsSignature=JSON.stringify(events);
+    const rows=events.map(item=>{
+     const n=item.seconds;
+     const duration=[n>=3600?Math.floor(n/3600)+' ч':'',n>=60?Math.floor(n/60)%60+' мин':'',n%60+' с'].filter(Boolean).join(' ');
+     const line=E('div',{style:'padding:10px 0;border-bottom:1px solid #8884'});
+     const title=E('strong'),meta=E('div');
+     title.textContent=item.reason+' · '+duration;
+     meta.textContent=item.start+' → '+item.end+' · '+(item.restarts?'Автоперезапусков: '+item.restarts:'Без автоперезапуска');
+     line.append(title,meta);
+     return line;
+    });
+    tsHistory.replaceChildren(...(rows.length?rows:[E('p',{},'Восстановлений пока нет.')]));
+   }
    const visible={connect:!['Running','Missing','NeedsMachineAuth'].includes(s.state),save:s.state==='Running',disconnect:['Running','Starting','NeedsLogin','NeedsMachineAuth'].includes(s.state),logout:['Running','Stopped','NeedsMachineAuth'].includes(s.state),disable:s.boot||!['Disabled','Missing'].includes(s.state)};
    for(const [k,b] of Object.entries(tsButtons)){b.style.display=visible[k]?'':'none';b.disabled=!!s.busy}
    for(const el of [tsName,tsDns,tsRoutes,tsShield])el.disabled=!!s.busy||s.state==='Missing';
@@ -2728,7 +2798,9 @@ return view.extend({
     E('label',{},[tsRoutes,' Принимать маршруты других устройств']),
     E('label',{},[tsShield,' Блокировать входящие соединения Tailscale'])])),
    E('p',{},'По умолчанию сохраняется DNS Beryl. Для доступа к роутеру оставьте блокировку входящих соединений выключенной. Домашняя подсеть и выходной узел автоматически не публикуются.'),
-   E('div',{style:group},[tsBtn('connect','Подключить Tailscale',true),tsBtn('save','Применить настройки',true),btn14('Проверить статус',()=>tsCall('status')),tsBtn('disconnect','Отключить'),tsBtn('disable','Выключить службу'),tsBtn('logout','Выйти из аккаунта')])
+   E('div',{style:group},[tsBtn('connect','Подключить Tailscale',true),tsBtn('save','Применить настройки',true),btn14('Проверить статус',()=>tsCall('status')),tsBtn('disconnect','Отключить'),tsBtn('disable','Выключить службу'),tsBtn('logout','Выйти из аккаунта')]),
+   E('h3',{},'История восстановления Tailscale'),
+   E('small',{},'Последние 100 событий по времени роутера. Длительность от обнаружения сбоя до подтверждения связи. Проверка каждые 30 секунд.'),tsHistory
   ]);
   Object.values(tsButtons).forEach(b=>b.disabled=true);
   let active16='',busy16=false,dirty16=false,period16=1,stats16={},device16={},draft16={},signature16='';
@@ -2933,7 +3005,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.17.3-r1'
+logstep 'Начало установки 1.17.4-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
