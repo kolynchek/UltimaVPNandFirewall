@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=319581ce3375f4e0aed9d787b1761065e087f1d2d8a11261a914ca6b042fb537
+sha=34696c6d6f4435d3931c9d0014dcda2444211674f9a3f76173ce961f086c6745
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -118,7 +118,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.20.1-r1
+pkgver = 1.20.3-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -132,7 +132,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.20.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.20.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -743,7 +743,10 @@ def status(message,names,ready=False):
 
 cache=Path('/etc/beryl/last-good.gz')
 def identity():
-    return hashlib.sha256(json.dumps([setting('url'),setting('server')]).encode()).hexdigest()
+    import beryl_via
+    parts=[setting('url'),setting('server')]
+    parts.extend(beryl_via.cache_context(setting('current')))
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 def persist(names,summary,next_boot):
     blob=json.dumps([identity(),names,summary,next_boot],sort_keys=True,separators=(',',':')).encode()
@@ -946,13 +949,14 @@ def main():
                     personal=sites.load()
                     choices=devices.config()
                     fast=not child and template is not None
+                    import beryl_via
                     if fast:
-                        cfg=prepare(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]),personal,choices)
+                        cfg=prepare(beryl_via.attach(dict(template,outbounds=[selected['proxy'],*template['outbounds'][1:]]),setting('current'),wanted),personal,choices)
                         counts=description.split(' · ',2)[-1]
                         db=None
                     else:
                         db=whitelist()
-                        cfg=prepare(config(db,selected),personal,choices)
+                        cfg=prepare(beryl_via.attach(config(db,selected),setting('current'),wanted),personal,choices)
                         counts=f"{len(db['domains'])} доменов · {db['addresses']} IP"
 
                     cfg['inbounds'][-1]['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
@@ -1395,7 +1399,7 @@ VPN='127.0.0.1#15354'
 
 def txt(name,server='127.0.0.1'):
     try:
-        p=sp.run(['nslookup','-type=TXT',name,server.replace('#',':')],capture_output=True,timeout=6,text=True)
+        p=sp.run(['nslookup','-retry=1','-timeout=3','-type=TXT',name,server.replace('#',':')],capture_output=True,timeout=6,text=True)
         return re.findall(r'text\s*=\s*"([^"]+)"',p.stdout)
     except (OSError,sp.SubprocessError):return []
 
@@ -1439,21 +1443,32 @@ def apply(text):
         sp.run(['/etc/init.d/dnsmasq','restart'],timeout=20)
         raise
 
+def policy(successes):
+    armed=(D/'armed').exists()
+    current=CONF.read_text() if CONF.exists() else ''
+    # Refresh the endpoint exceptions even if the old tunnel no longer answers.
+    if armed and 'server='+VPN in current:
+        apply(config(VPN))
+    if armed and 'doh' in txt('proto.on.quad9.net',VPN):
+        successes+=1
+        if successes>=2 or 'server='+VPN in current:
+            apply(config(VPN))
+            return 2
+        if not current and 'doh' in txt('proto.on.quad9.net',DIRECT):
+            apply(config(DIRECT))
+        return successes
+    if 'doh' in txt('proto.on.quad9.net',DIRECT):
+        apply(config(DIRECT))
+    return 0
+
 def main():
-    failures=0
+    successes=0
     while True:
-        try:
-            armed=(D/'armed').exists()
-            if armed and 'doh' in txt('proto.on.quad9.net',VPN):
-                failures=0
-                apply(config(VPN))
-            else:
-                failures+=1
-                if (not armed or failures>=2 or not CONF.exists()) and 'doh' in txt('proto.on.quad9.net',DIRECT):
-                    apply(config(DIRECT))
+        try:successes=policy(successes)
         except Exception:
+            successes=0
             sp.run(['logger','-t','beryl','Encrypted DNS setup failed'],timeout=3)
-        time.sleep(15)
+        time.sleep(5 if successes<2 else 10)
 if __name__=='__main__':main()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
@@ -1494,12 +1509,13 @@ def online(port,reverse=False):
         except (OSError,sp.TimeoutExpired): pass
     return False
 
-def candidate(proxy):
+def candidate(proxy,label=None):
+    import beryl_via
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port=sock.getsockname()[1]
     cfg=dict(log={'loglevel':'none'},inbounds=[dict(listen='127.0.0.1',port=port,
-             protocol='socks',settings={'auth':'noauth'})],outbounds=[proxy])
+             protocol='socks',settings={'auth':'noauth'})],outbounds=beryl_via.route(proxy,b.setting("current"),label) if label else [proxy])
     x=sp.Popen(['xray','run','-config','stdin:'],stdin=sp.PIPE,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     try:
         x.stdin.write(json.dumps(cfg).encode())
@@ -1533,7 +1549,7 @@ def roundtrip(request):
             try:
                 entries=load()
                 idx=b.options([e['name'] for e in entries])[preferred]
-                return {'ok':True,'recovered':bool(candidate(entries[idx]['proxy']))}
+                return {'ok':True,'recovered':bool(candidate(entries[idx]['proxy'],preferred))}
             except Exception:return {'ok':True,'recovered':False}
         return {'ok':True}
     if not internet():return {'wan':False}
@@ -1556,7 +1572,7 @@ def roundtrip(request):
     start=request['offset']%len(order)
     for n in (order[start:]+order[:start])[:2]:
         try:
-            if candidate(entries[choices[n]]['proxy']):
+            if candidate(entries[choices[n]]['proxy'],n):
                 if online(10809): return {'ok':True}
                 return {'switch':n} if internet() else {'wan':False}
         except Exception: pass
@@ -1708,7 +1724,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.20.1-r1'
+VERSION='1.20.3-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1843,6 +1859,50 @@ def main(action):
 if __name__=='__main__':
     try: main(sys.argv[1])
     except Exception: note('Ошибка проверки GitHub, подписи или резервной копии. Установка отменена.')
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_via.py" <<'BERYL_FILE'
+"""Optional per-router two-hop route. Never accept dialer settings from a feed."""
+import json
+from pathlib import Path
+import beryl_catalog as catalog
+
+RULE=Path('/etc/beryl/via.json')
+TAG='beryl-relay'
+
+def cache_context(profile):
+    # A cached tunnel must not silently reuse an old relay or its credentials.
+    if not RULE.is_file():return []
+    rule=json.loads(RULE.read_text())
+    if profile!=rule['profile']:return []
+    return [rule,catalog.config()['profiles'].get(rule['via_profile'])]
+
+def route(proxy,profile,label):
+    if not RULE.is_file():return [proxy]
+    rule=json.loads(RULE.read_text())
+    if (profile,label)!=(rule['profile'],rule['server']):return [proxy]
+    cfg=catalog.config()
+    via=rule['via_profile']
+    if via==profile:raise ValueError('recursive relay')
+    url=cfg['profiles'][via]
+    entries=catalog.read(url).get('entries')
+    if not entries:
+        entries=catalog.b.subscription(url)
+        catalog.remember(url,entries)
+    idx=catalog.b.options([e['name'] for e in entries])[rule['via_server']]
+    relay=entries[idx]['proxy']
+    if not relay or relay.get('protocol')!='vless':raise ValueError('relay unavailable')
+    stream=dict(proxy['streamSettings'],sockopt={'dialerProxy':TAG})
+    return [dict(proxy,streamSettings=stream),dict(relay,tag=TAG)]
+
+def attach(cfg,profile,label):
+    out=cfg['outbounds']
+    if out[0].get('streamSettings',{}).get('sockopt',{}).get('dialerProxy')==TAG:
+        if not any(o.get('tag')==TAG for o in out):raise ValueError('missing relay')
+        return cfg
+    target,*relay=route(out[0],profile,label)
+    cfg['outbounds']=[target]+[o for o in out[1:] if o.get('tag')!=TAG]+relay
+    return cfg
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/kolynchek-release.pub" <<'BERYL_FILE'
@@ -2109,8 +2169,8 @@ def reserve():
     entries=health.load()
     idx=b.resolve([e['name'] for e in entries],b.setting('server'))
     idx=b.options([e["name"] for e in entries])[idx]
-    choices=[e['proxy'] for i,e in enumerate(entries) if i!=idx and e['proxy']]
-    if any(health.candidate(p) for p in choices[:2]): return True,'Запасной туннель прошёл два HTTPS-запроса'
+    choices=[(entries[i]['proxy'],n) for n,i in b.options([e['name'] for e in entries]).items() if i!=idx and entries[i]['proxy']]
+    if any(health.candidate(p,n) for p,n in choices[:2]): return True,'Запасной туннель прошёл два HTTPS-запроса'
     return False,'Не найден доступный резерв среди первых двух кандидатов'
 
 def dnsroute():
@@ -2438,12 +2498,13 @@ def latency(proxy):
         if values: return dict(ms=round(statistics.median(values)),kind='TCP')
     return {}
 
-def check(proxy):
+def check(proxy,profile,label):
+    import beryl_via
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port=sock.getsockname()[1]
     cfg=dict(log={'loglevel':'none'},inbounds=[dict(listen='127.0.0.1',port=port,
-             protocol='socks',settings={'auth':'noauth'})],outbounds=[proxy])
+             protocol='socks',settings={'auth':'noauth'})],outbounds=beryl_via.route(proxy,profile,label))
     x=sp.Popen(['xray','run','-config','stdin:'],stdin=sp.PIPE)
     try:
         x.stdin.write(json.dumps(cfg).encode())
@@ -2489,7 +2550,7 @@ def main():
             if profile_key()!=data['profile_key']:raise ValueError()
             try: result=latency(proxy)
             except Exception: result={}
-            try: result['ok']=check(proxy)
+            try: result['ok']=check(proxy,group['profile'],label)
             except Exception: result['ok']=False
             group['results'][label]=result
             if group['profile']==cfg['current']:data['results'][label]=result
@@ -3441,10 +3502,10 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.20.1-r1'
+logstep 'Начало установки 1.20.3-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
-for f in settings sites devices; do
+for f in settings sites devices via.json; do
  if [ -f "/etc/beryl/$f" ]; then sha256sum "/etc/beryl/$f" >>"$W/preserved"; fi
 done
 apk --no-network --allow-untrusted add "$W"/*.apk
