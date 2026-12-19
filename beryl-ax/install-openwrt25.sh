@@ -209,7 +209,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.3.1-r1'
+version='2.4.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -254,7 +254,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.3.1-r1
+pkgver = 2.4.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -268,7 +268,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.3.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.4.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -715,7 +715,7 @@ class Panel(HTTPServer):
             if time.monotonic()<until and cfg.get('enabled'):
                 (D/'retries').unlink(missing_ok=True)
                 apply()
-        beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)),remote_pick)
+        beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)),remote_pick,lambda patch:commit(dict(cfg,**patch)))
         # Run the existing locked catalogue worker even when LuCI is closed.
         if time.monotonic()>=self.next_catalog:
             self.next_catalog=time.monotonic()+60
@@ -917,8 +917,8 @@ try:
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
 threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
-import beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
-for work in (beryl_fleet.worker,beryl_telegram.worker,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
+import beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
+for work in (beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
     threading.Thread(target=work,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
@@ -2366,8 +2366,12 @@ def apply(text):
 def vpn_available(retry=False):
     if 'doh' in txt('proto.on.quad9.net',VPN):return True
     if not retry:return False
-    time.sleep(.5)
-    return 'doh' in txt('proto.on.quad9.net',VPN)
+    try:count=int(Path('/etc/beryl/dns-retries').read_text())
+    except (ValueError,OSError):count=1
+    for _ in range(max(1,min(3,count))):
+        time.sleep(.5)
+        if 'doh' in txt('proto.on.quad9.net',VPN):return True
+    return False
 
 def policy(successes):
     armed=(D/'armed').exists()
@@ -2564,8 +2568,8 @@ def digest(x):
 def config():
     return dict(sites=sites.load(),groups=rules.groups(),profiles=read(P/'settings',{}).get('profiles',{}))
 
-RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot')
-REQUIRED={'diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
+RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule')
+REQUIRED={'preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
 
 def rights(a):
     if not a:return []
@@ -2685,10 +2689,14 @@ def status(local=False):
         beryl_ip.state(extra)
         extra.pop('enabled')
         extra.pop('message')
-    return dict(**extra,**overview(),ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
+    access=read(ACCESS,{})
+    backup=read(P/'fleet-undo',{})
+    if 'sync' in rights(access) and backup and backup.get('owner')==access.get('hash'):
+        extra.update(undo=backup['id'],undoKeys=list(backup['before']))
+    return dict(sync24=True,**extra,**overview(),ready=bool(st.get('ready') and (D/'armed').exists() and (D/'active.json').exists()),update=upd.status(),usage=usage,revision=digest(c),counts={k:len(v) for k,v in c.items()},
                 enabled=bool(cfg.get('enabled')),message=st.get('message','') if cfg.get('enabled') else 'VPN выключен')
 
-def execute(x,commit,pick=None):
+def execute(x,commit,pick=None,patch=None):
     op=x['op']
     if op in REQUIRED and REQUIRED[op] not in rights(read(ACCESS,{})):
         return dict(problem='Действие запрещено на принимающем роутере')
@@ -2697,6 +2705,9 @@ def execute(x,commit,pick=None):
     if op=='detail':return detail()
     if op=='progress':return dict(diag=diagnostic(),**overview())
     if upd.status()['busy']:return dict(problem='Идёт обновление')
+    if op in ('preview24','apply24','auto24','undo24'):
+        import beryl_sync
+        return beryl_sync.remote(x,patch)
     if op=='diagnose':
         import beryl_diag
         if x['mode'] not in ('quick','network'):raise ValueError()
@@ -2736,12 +2747,12 @@ def execute(x,commit,pick=None):
     else:raise ValueError()
     return status()
 
-def tick(commit,pick=None):
+def tick(commit,pick=None,patch=None):
     try:x,key,out,limit=jobs.get_nowait()
     except queue.Empty:return
     try:
         if time.monotonic()>limit or read(ACCESS,{})!=key:raise ValueError()
-        result=execute(x,commit,pick)
+        result=execute(x,commit,pick,patch)
         if x['op'] in REQUIRED:audit(x['op']+(' · отказ' if 'problem' in result else ' · принято'),key['ip'])
         out.put(result)
     except Exception:out.put(dict(problem='Проверьте параметры, каталоги серверов и доступность обновления'))
@@ -2810,6 +2821,9 @@ def call(node,x):
 def action(x):
     op=x['op']
     nodes=read(NODES,{})
+    import beryl_sync
+    if op in ('preview24','apply24','undo24','stop24','dns24'):
+        return beryl_sync.action(x,nodes)
     if op=='grant':
         token=secrets.token_hex(32)
         pin=hashlib.sha256(ssl.PEM_cert_to_DER_cert((P/'cert').read_text())).hexdigest()
@@ -2846,6 +2860,7 @@ def action(x):
         nodes[addr]=[addr,pin,token]
         write(NODES,nodes)
     elif op=='remove':
+        beryl_sync.stop(x['ip'])
         nodes.pop(x['ip'],None)
         write(NODES,nodes)
     elif op!='list':
@@ -2854,7 +2869,8 @@ def action(x):
         return call(nodes[x['ip']],x)
     try:addr=own()
     except Exception:addr=''
-    return dict(local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
+    plans={k:dict(keys=v['keys'],message=read(D/('sync-'+k),'Включено')) for k,v in beryl_sync.plans().items() if k in nodes}
+    return dict(plans=plans,retries=read(P/'dns-retries',1),local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_groups.py" <<'BERYL_FILE'
@@ -4090,6 +4106,197 @@ def action(op,x):
 if __name__=='__main__':execute(json.load(sys.stdin))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_sync.py" <<'BERYL_FILE'
+"""One-way fleet plans. Only transmit the selected package settings."""
+import time
+import beryl_fleet as f,beryl_plus as plus,beryl_safety as safety
+from beryl_devices import P,D,read,write
+from beryl_fleet import digest
+PLANS=P/'fleet-plans'
+BACK=P/'fleet-undo'
+DNS=P/'dns-retries'
+FIELDS=('sites','groups','profiles','reserve','dns','protection')
+POLICY={'reserve','dns','protection'}
+class Conflict(Exception):pass
+
+def selected(keys):
+    if not isinstance(keys,list) or not keys or len(keys)>len(FIELDS) or not set(keys)<=set(FIELDS):raise ValueError()
+    return [k for k in FIELDS if k in keys]
+
+def snapshot(keys):
+    cfg=read(P/'settings',{})
+    data=f.config()
+    data.update(reserve=dict(auto=cfg.get('auto',True),cross=plus.prefs()['cross']),dns=read(DNS,1),protection=safety.mode())
+    return {k:data[k] for k in selected(keys)}
+
+def validate(values,before):
+    result=dict(values)
+    for k,v in values.items():
+        if k=='sites':
+            if not isinstance(v,list) or f.sites.normalize('\n'.join(v))!=v:raise ValueError()
+        if k=='groups':
+            f.rules.validate(v)
+            for item in v:
+                if item not in before[k]:
+                    try:f.rules.resolve(item)
+                    except Exception:raise Conflict('Сначала добавьте подписки и обновите каталог серверов на получателе.')
+        if k=='profiles':
+            if not isinstance(v,dict) or len(set(v)|set(before[k]))>32:raise ValueError()
+            for name,url in v.items():
+                if not 0<len(name)<=60 or not name.isprintable():raise ValueError()
+                f.beryl_groups.origin(url)
+                if name in before[k] and before[k][name]!=url:raise Conflict('Подписки с одинаковым именем имеют разные ссылки.')
+            result[k]={**before[k],**v}
+        if k=='reserve' and (not isinstance(v,dict) or set(v)!={'auto','cross'} or any(type(a)!=bool for a in v.values())):raise ValueError()
+        if k=='dns' and (type(v)!=int or v not in (1,2,3)):raise ValueError()
+        if k=='protection' and (v not in ('strict','normal') or before[k]=='emergency'):raise Conflict('Аварийный режим не синхронизируется.')
+    return result
+
+def store(values,commit):
+    cfg=read(P/'settings',{})
+    patch={}
+    if 'profiles' in values:patch['profiles']=values['profiles']
+    if 'reserve' in values:
+        patch['auto']=values['reserve']['auto']
+        write(P/'preferences',dict(plus.prefs(),cross=values['reserve']['cross']))
+    if 'sites' in values:f.sites.store('\n'.join(values['sites']))
+    if 'groups' in values:write(P/'groups.json',values['groups'])
+    if 'dns' in values:write(DNS,values['dns'])
+    if patch:commit(patch)
+    if 'protection' in values:safety.change(values['protection'],cfg.get('enabled',False))
+
+def receive(x,commit):
+    access=read(f.ACCESS,{})
+    op=x['op']
+    undo=op=='undo24'
+    if undo:
+        backup=read(BACK,{})
+        if backup.get('owner')!=access.get('hash') or x.get('id')!=backup.get('id') or not backup:raise Conflict('Нет подходящей копии.')
+        x=dict(value=backup['before'],expected=backup['after'])
+    values=x['value']
+    keys=selected(list(values))
+    if POLICY.intersection(keys) and 'policy' not in f.rights(access):raise Conflict('На получателе нет права менять DNS, авторезерв и защиту.')
+    if op=='auto24' and 'schedule' not in f.rights(access):raise Conflict('Автосинхронизация запрещена получателем.')
+    if op!='preview24' and (read(D/'diag',{}).get('running') or f.overview()['switching']):raise Conflict('Узел занят. Повторите после проверки.')
+    before=snapshot(keys)
+    if op!='preview24' and x['expected']!=digest(before):raise Conflict('Получатель изменён. Нужен новый предпросмотр.')
+    if undo:
+        if 'profiles' in keys and read(P/'settings',{}).get('current') in set(before['profiles'])-set(values['profiles']):
+            raise Conflict('Сначала переключитесь на прежнюю подписку.')
+        after=values
+    else:
+        if op=='preview24' and 'profiles' in values:
+            hashes=values.pop('profiles')
+            if len(set(hashes)|set(before['profiles']))>32:raise ValueError()
+            if any(digest(url)!=hashes[n] for n,url in before['profiles'].items() if n in hashes):
+                raise Conflict('Подписки с одинаковым именем имеют разные ссылки.')
+            after=validate(values,before)
+            after['profiles']={**dict.fromkeys(hashes),**before['profiles']}
+        else:after=validate(values,before)
+    changed={k:after[k] for k in keys if before[k]!=after[k]}
+    if op=='preview24':
+        def summary(v):return len(v) if isinstance(v,(list,dict)) else v
+        return dict(expected=digest(before),changes={k:[before[k],after[k]] if k in POLICY else [summary(before[k]),summary(after[k])] for k in changed},
+                    added=list(set(after.get('profiles',{}))-set(before.get('profiles',{}))))
+    if op=='auto24' and 'protection' in changed and changed['protection']!='strict':raise Conflict('Ослабление защиты требует ручного подтверждения.')
+    if changed:
+        old={k:before[k] for k in changed}
+        previous=read(BACK,None)
+        if not undo:write(BACK,dict(before=old,after=digest(changed),id=f.secrets.token_hex(12),owner=access['hash']))
+        try:store(changed,commit)
+        except Exception:
+            store(old,commit)
+            if not undo:
+                if previous:write(BACK,previous)
+                else:BACK.unlink(missing_ok=True)
+            raise
+        if undo:BACK.unlink(missing_ok=True)
+    return dict(ok=True,changed=list(changed),expected=digest(after))
+
+def remote(x,commit):
+    try:return receive(x,commit)
+    except Conflict as e:return dict(problem=str(e))
+
+def plans():
+    return read(PLANS,{})
+
+def record(ip,msg):
+    write(D/('sync-'+ip),time.strftime('%d.%m %H:%M')+' · '+msg)
+
+def stop(ip):
+    a=plans()
+    if ip in a:
+        del a[ip]
+        write(PLANS,a)
+    (D/('sync-'+ip)).unlink(missing_ok=True)
+
+def send(node,op,value,expected):
+    return f.call(node,dict(op=op,value=value,expected=expected))
+
+def action(x,nodes):
+    op=x['op']
+    if op=='dns24':
+        if type(x['count'])!=int or x['count'] not in (1,2,3):raise ValueError()
+        write(DNS,x['count'])
+        return dict(ok=True)
+    ip=x['ip']
+    node=nodes[ip]
+    if op=='preview24':
+        value=snapshot(x['keys'])
+        preview=dict(value)
+        if 'profiles' in value:preview['profiles']={k:digest(v) for k,v in value['profiles'].items()}
+        result=send(node,op,preview,'')
+        return dict(result,source=digest([node,value]))
+    with plus.guard('sync24.lock'):
+        if op=='stop24':
+            stop(ip)
+            return dict(ok=True)
+        if op=='undo24':
+            stop(ip)
+            return f.call(node,dict(op=op,id=x['id']))
+        if op!='apply24':raise ValueError()
+        keys=selected(x['keys'])
+        value=snapshot(keys)
+        if x['source']!=digest([node,value]):return dict(problem='Источник изменён. Повторите предпросмотр.')
+        result=send(node,op,value,x['expected'])
+        if result.get('ok'):
+            stop(ip)
+            if x.get('auto') is True:
+                a=plans()
+                a[ip]=dict(keys=keys,node=digest(node),source=digest(value),expected=result['expected'])
+                write(PLANS,a)
+                record(ip,'Включено')
+        return result
+
+def cycle(ip):
+    lock=plus.guard('sync24.lock',False)
+    if not lock:return
+    with lock:
+        a=plans()
+        plan=a.get(ip)
+        if not plan:return
+        node=read(f.NODES,{}).get(ip)
+        if digest(node)!=plan['node']:stop(ip);return
+        value=snapshot(plan['keys'])
+        if digest(value)==plan['source']:return
+        result=send(node,'auto24',value,plan['expected'])
+        if not result.get('ok'):
+            record(ip,result.get('problem','Ошибка обмена'))
+            return
+        plan.update(source=digest(value),expected=result['expected'])
+        write(PLANS,a)
+        record(ip,'Синхронизировано')
+
+def worker():
+    while True:
+        time.sleep(60)
+        try:
+            for ip in plans():
+                try:cycle(ip)
+                except Exception:record(ip,'Нет ответа. Повтор через минуту.')
+        except Exception:pass
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_telegram.py" <<'BERYL_FILE'
 """Outbound-only Telegram notifications. Never log HTTP bodies or request paths."""
 import json,re,time,http.client,ssl
@@ -4279,7 +4486,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.3.1-r1'
+VERSION='2.4.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17232,12 +17439,59 @@ return view.extend({
   }},label);
   const board23=E('div',{style:'overflow-x:auto;margin:12px 0'}),stamp23=E('small'),names23=new Map();
   let active23=false,timer23,serial23=0;
-  const keys23={addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
+  const keys23={schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
+  const fields24={sites:'Личный белый список',groups:'Группы маршрутизации',profiles:'Подписки · только добавление',reserve:'Авторезерв и переход между подписками',dns:'Повторы проверки DNS',protection:'Защита VPN'};
+  const names24=keys=>keys.map(k=>fields24[k]).join(', ');
+  function sync24(card,ip,r,a){
+   const plan=a.plans[ip],title=r?.alias||ip;
+   const box=E('details',{style:'margin:12px 0'},[E('summary',{style:'font-weight:bold;cursor:pointer'},'Синхронизация · '+(plan?'каждую минуту':'по запросу'))]);
+   card.append(box);
+   if(plan)box.append(E('p',{},plan.message+' · '+names24(plan.keys)),fleetButton('Остановить синхронизацию',async()=>{
+    await requestFleet({op:'stop24',ip});await loadFleet()
+   }));
+   if(!r?.rights?.includes('sync')){box.append(E('p',{},'Нужны связь и разрешение «Синхронизация» на получателе.'));return}
+   const inputs={},auto=E('input',{type:'checkbox'}),preview=E('div',{'aria-live':'polite'});
+   const clear=()=>preview.replaceChildren();
+   box.append(E('p',{},'Этот роутер → '+title+'. Списки и группы заменяются целиком. Подписки получателя сохраняются. LAN, Wi-Fi, Tailscale, Telegram, устройства и статистика не передаются.'));
+   for(const [k,text] of Object.entries(fields24)){
+    const c=inputs[k]=E('input',{type:'checkbox',change:clear});
+    c.disabled=['reserve','dns','protection'].includes(k)&&!r.rights.includes('policy');
+    c.checked=!c.disabled&&!!plan?.keys.includes(k);
+    box.append(E('label',{style:'display:block;margin:7px 0'},[c,' '+text+(c.disabled?' · нужно право «Политики»':'')]));
+   }
+   auto.disabled=!r.rights.includes('schedule');auto.checked=!!plan&&!auto.disabled;auto.onchange=clear;
+   box.append(E('label',{style:'display:block;margin:10px 0'},[auto,' Повторять при изменениях источника · раз в минуту'+(auto.disabled?' · нужно право «Расписание»':'')]));
+   const format=v=>typeof v==='object'?'авторезерв '+(v.auto?'вкл':'выкл')+', между подписками '+(v.cross?'да':'нет'):({normal:'Обычный',strict:'Kill Switch'}[v]||String(v));
+   box.append(fleetButton('Предпросмотр',async()=>{
+    clear();
+    const keys=Object.keys(inputs).filter(k=>inputs[k].checked);
+    if(!keys.length)throw Error('Выберите параметры для передачи.');
+    const check=await requestFleet({op:'preview24',ip,keys});
+    const diff=Object.entries(check.changes).map(([k,v])=>fields24[k]+' · '+format(v[0])+' → '+format(v[1]));
+    if(check.added.length)diff.push('Новые подписки · '+check.added.join(', '));
+    if(!diff.length)diff.push('Настройки совпадают.');
+    const scheduled=auto.checked;
+    preview.replaceChildren(...diff.map(v=>E('p',{},v)),fleetButton(scheduled?'Применить и включить расписание':'Применить один раз',async()=>{
+     if(!confirm(title+' · '+diff.join('\n')+'\n'+(scheduled?'Дальше изменения будут передаваться без подтверждения.':'Существующее расписание для этого узла будет остановлено.')+(keys.includes('profiles')?' Будут переданы ссылки подписок.':'')+(keys.includes('protection')?' Изменится политика Kill Switch.':'')))return;
+     const res=await requestFleet({op:'apply24',ip,keys,source:check.source,expected:check.expected,auto:scheduled});
+     await loadFleet();fleetNote.textContent=res.changed.length?'Сохранено · '+names24(res.changed):'Настройки совпадают. Режим сохранён.';
+    }));
+   }),preview);
+   if(r.undo)box.append(E('p',{},'Последняя копия · '+names24(r.undoKeys)),fleetButton('Откатить синхронизацию',async()=>{
+    if(!confirm('Остановить расписание и вернуть '+names24(r.undoKeys)+' на '+title+'?'))return;
+    await requestFleet({op:'undo24',ip,id:r.undo});await loadFleet();fleetNote.textContent='Предыдущие настройки восстановлены.';
+   }));
+  }
   function permissions23(a){
    const alias=E('input',{maxlength:32,placeholder:'Например, Дом',value:a.local.alias||''});
    const config=E('details',{style:'margin:12px 0'},[E('summary',{style:'cursor:pointer;font-weight:bold'},'Имя и права этого роутера'),
     E('div',{style:group+';margin:10px 0'},[alias,fleetButton('Сохранить имя',async()=>{await requestFleet({op:'rename',alias:alias.value});await loadFleet()})])]);
    access22.replaceChildren(config);
+   const attempts=E('select');
+   for(let n=1;n<=3;n++)attempts.add(new Option(String(n),String(n),false,n===a.retries));
+   config.append(E('div',{style:group},['Повторы проверки Quad9 через VPN до резервного DNS',attempts,fleetButton('Сохранить повторы DNS',async()=>{
+    await requestFleet({op:'dns24',count:Number(attempts.value)});fleetNote.textContent='Повторы DNS сохранены.';
+   })]));
    if(!a.owner)return;
    const fields={},checks=E('div',{style:'display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px;margin:12px 0'});
    for(const [key,title] of Object.entries(keys23)){
@@ -17371,7 +17625,7 @@ return view.extend({
     if(ip)buttons.append(fleetButton('Забыть',async()=>{if(confirm('Убрать '+ip+' из списка?')){await requestFleet({op:'remove',ip});await loadFleet()}}));
     let r;
     try{r=ip?await requestFleet({op:'status',ip}):a.local}
-    catch(e){rows.push([ip,null]);card.append(E('strong',{},ip+' · нет связи'),buttons);continue}
+    catch(e){rows.push([ip,null]);card.append(E('strong',{},ip+' · нет связи'),buttons);if(a.plans[ip])sync24(card,ip,null,a);continue}
     const u=r.update,c=r.counts;
     rows.push([ip,r]);
     card.append(E('strong',{},(ip||'Этот роутер')+' · '+u.version),E('p',{},r.message),
@@ -17382,7 +17636,8 @@ return view.extend({
     if(r.rights&&!r.rights.includes('update'))mark.disabled=true;
     else fleetTargets.push({ip,u,mark});
     card.append(E('label',{},[mark,' В очередь обновления · '+(u.busy?'занят':u.latest||'версия не проверена')]));
-    if(!r.rights||r.rights.includes('sync'))for(const [kind,title] of [['sites','Заменить личный список'],['profiles','Добавить подписки'],['groups','Заменить группы сайтов']]){
+    if(r.sync24)sync24(card,ip,r,a);
+    else if(!r.rights||r.rights.includes('sync'))for(const [kind,title] of [['sites','Заменить личный список'],['profiles','Добавить подписки'],['groups','Заменить группы сайтов']]){
      buttons.append(fleetButton(title,async()=>{
       if(!confirm(title+' на '+ip+' данными этого роутера? Будет передано записей — '+a.local.counts[kind]+'.'))return;
       await requestFleet({op:'sync',ip,revision:r.revision,kind});await loadFleet();
@@ -17510,7 +17765,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.3.1-r1'
+logstep 'Начало установки 2.4.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do

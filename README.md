@@ -1,6 +1,6 @@
 # UltimaVPNandFirewall
 
-**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 2.3.1 для OpenWrt 24 и 25](beryl-ax/README.md)**
+**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 2.4.0 для OpenWrt 24 и 25](beryl-ax/README.md)**
 
 ## Полная установка Kolynchek VPN одной командой
 
