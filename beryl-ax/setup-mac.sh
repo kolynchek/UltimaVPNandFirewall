@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=3907e5c1ed8aca74bd8f0b699950be6acdd5f3ec15b4f04be1b0cfe298befbda
+sha=ba778c690b111366cff4421fb1e6a771d53c0987f9d3c1c13b37d3ee34816397
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -237,7 +237,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='2.4.0-r1'
+version='2.5.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -282,7 +282,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 2.4.0-r1
+pkgver = 2.5.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -296,7 +296,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-2.4.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-2.5.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -694,7 +694,9 @@ def supervise():
         next_test=now+5
     else:
         offset=result.get('offset',offset+2)
-        if (result.get('empty') or result.get('unavailable') and offset==0) and emergency():return
+        if (P/'fleet-exit').exists():
+            plus.write(D/'exit-needed',time.monotonic())
+        elif (result.get('empty') or result.get('unavailable') and offset==0) and emergency():return
         health_status=('Нет других серверов' if result.get('empty') else
             'Резерв не загружен' if result.get('error') else 'Нет ответа от резервных узлов')+' · повтор через 15 с'
         next_test=now+15
@@ -1221,6 +1223,8 @@ def verify_rules(routing):
         raise RuntimeError('Unexpected routing version')
 
 def replace_rules(routing):
+    import beryl_exit
+    routing=beryl_exit.routing(routing)
     path=D/'routing.json'
     save(path.name,{'routing':routing})
     try:
@@ -1234,7 +1238,8 @@ def update_live(current,routing):
     handover.remap(routing,current['outbounds'][0]['tag'])
     old=current['routing']
     if old==routing:
-        verify_rules(old)
+        import beryl_exit
+        verify_rules(beryl_exit.routing(old))
         return False
     try:
         replace_rules(routing)
@@ -1250,6 +1255,8 @@ def arm():
         (D/'armed').write_text(Path('/proc/uptime').read_text().split()[0])
 
 def main():
+    import beryl_exit
+    for path in (beryl_exit.STATE,beryl_exit.FAULT):path.unlink(missing_ok=True)
     D.mkdir(mode=0o755,exist_ok=True)
     D.chmod(0o700)
     started=time.monotonic()
@@ -1340,6 +1347,8 @@ def main():
                 status('Xray остановился',names)
                 sys.exit(1)
             if child:
+                try:beryl_exit.tick(sys.modules[__name__])
+                except Exception:pass
                 result27=handover.handle(sys.modules[__name__],summary)
                 if result27:
                     wanted,names,summary=result27
@@ -2437,6 +2446,152 @@ def main():
 if __name__=='__main__':main()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_exit.py" <<'BERYL_FILE'
+"""One-hop TCP failover. Persistent policy, volatile routing and deadlines."""
+import socket,threading,select,time
+import beryl_fleet as f
+from beryl_devices import P,D,read,write
+CONF=P/'fleet-exit'
+STATE=D/'exit-state'
+FAULT=D/'exit-needed'
+slots=threading.BoundedSemaphore(32)
+active=None
+retry=good=0
+
+def configure(x,nodes):
+    ip=x['ip']
+    if not ip:CONF.unlink(missing_ok=True)
+    else:
+        minutes=x['minutes']
+        if type(minutes)!=int or not 1<=minutes<=120 or ip==f.own():raise ValueError()
+        node=nodes[f.ip(ip)]
+        if 'exit' not in f.call(node,dict(op='status')).get('rights',[]):raise ValueError()
+        write(CONF,dict(ip=ip,minutes=minutes,key=f.digest(node)))
+    FAULT.unlink(missing_ok=True)
+    return dict(ok=True)
+
+def info():
+    c=read(CONF,{})
+    return dict(ip=c.get('ip',''),minutes=c.get('minutes',15),message=read(STATE,'Ожидание') if c else 'Выключен')
+
+def bridge(a,b,allowed):
+    a.settimeout(8);b.settimeout(8)
+    check=0
+    last=time.monotonic()
+    while time.monotonic()-last<120:
+        ready=[s for s in (a,b) if getattr(s,'pending',lambda:0)()] or select.select([a,b],[],[],1)[0]
+        if time.monotonic()>=check:
+            if not allowed():break
+            check=time.monotonic()+1
+        for src in ready:
+            data=src.recv(32768)
+            if not data:return
+            (b if src is a else a).sendall(data)
+            check=0
+    last=time.monotonic()
+
+def serve(s,access):
+    def allowed():
+        return access==read(f.ACCESS,{}) and 'exit' in f.rights(access) and (D/'armed').exists()
+    if not allowed():return
+    # The dedicated health inbound always targets this router's local VPN.
+    with socket.create_connection(('127.0.0.1',10809),3) as local:
+        f.transfer(s,dict(ok=True))
+        bridge(s,local,allowed)
+
+def spawn(conn,fn,*args):
+    if not slots.acquire(False):conn.close();return
+    def run():
+        try:
+            with conn:fn(conn,*args)
+        except Exception:pass
+        finally:slots.release()
+    threading.Thread(target=run,daemon=True).start()
+
+def connect(local,node,stop):
+    with f.open_peer(node,dict(op='exit25')) as peer:
+        if f.receive(peer).get('ok'):bridge(local,peer,lambda:not stop.is_set())
+
+def listen(sock,node,stop):
+    with sock:
+        sock.settimeout(1)
+        while not stop.is_set():
+            try:c,_=sock.accept()
+            except socket.timeout:continue
+            spawn(c,connect,node,stop)
+
+def routing(base):
+    if not active:return base
+    rules=[]
+    for r in base['rules']:
+        tag=r['outboundTag']
+        if tag=='proxy' or tag.startswith('live-'):
+            if r.get('network')=='udp':rules.append(r);continue
+            if r.get('network')!='tcp':rules.append(dict(r,network='udp',ruleTag=r['ruleTag']+'-udp'))
+            r=dict(r,network='tcp',outboundTag=active['tag'])
+        rules.append(r)
+    return dict(base,rules=rules)
+
+def notify(target,back):
+    try:
+        import beryl_telegram as tg,beryl_plus as plus
+        plus.log('Резерв Tailscale · '+target)
+        tg.switched('reserve',target,back)
+    except Exception:pass
+
+def tick(b):
+    global active,retry,good
+    now=time.monotonic()
+    c=read(CONF,{})
+    if not c and not active:return
+    node=read(f.NODES,{}).get(c.get('ip'))
+    valid=node and f.digest(node)==c.get('key') and read(P/'settings',{}).get('auto',True)
+    if active:
+        ended=not valid or c!=active['config'] or now>=active['until']
+        if not ended and now<retry:return
+        retry=now+15
+        import beryl_health as h
+        good=good+1 if not ended and h.online(10809) else 0
+        if not ended and good<2 and h.online(active['port']):return
+        old,active=active,None
+        try:b.replace_rules(b.read('active.json')['routing'])
+        except Exception:
+            active=old
+            raise
+        old['stop'].set()
+        FAULT.unlink(missing_ok=True)
+        retry=time.monotonic()+60
+        msg='Локальный маршрут восстановлен' if good>=2 else 'Резерв завершён · проверьте локальный VPN'
+        write(STATE,msg);notify(msg,True)
+        return
+    if not valid or now<retry or not 0<=now-read(FAULT,-1000)<90:return
+    retry=now+30
+    import beryl_health as h,beryl_handover as hand
+    if h.online(10809):FAULT.unlink(missing_ok=True);return
+    stop=threading.Event()
+    sock=socket.socket()
+    sock.bind(('127.0.0.1',0));sock.listen(16)
+    port=sock.getsockname()[1]
+    threading.Thread(target=listen,args=(sock,node,stop),daemon=True).start()
+    try:
+        if not h.online(port):
+            write(STATE,'Резерв недоступен');return
+        tag='neighbor-'+str(port)
+        hand.add(b,dict(protocol='socks',tag=tag,settings=dict(servers=[dict(address='127.0.0.1',port=port)])))
+        base=b.read('active.json')['routing']
+        active=dict(config=c,tag=tag,port=port,stop=stop,until=time.monotonic()+60*c['minutes'])
+        try:b.replace_rules(base)
+        except Exception:
+            active=None
+            b.replace_rules(base)
+            raise
+        good=0
+        msg='Резерв TCP через '+c['ip']
+        write(STATE,msg);notify(msg,False)
+    finally:
+        if not active:stop.set()
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_features.py" <<'BERYL_FILE'
 """Named site routes and optional GL.iNet DNS integration."""
 import hashlib,json,re,subprocess as sp
@@ -2596,7 +2751,7 @@ def digest(x):
 def config():
     return dict(sites=sites.load(),groups=rules.groups(),profiles=read(P/'settings',{}).get('profiles',{}))
 
-RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule')
+RIGHTS=('addresses','clients','diagnose','pick','sync','update','restart','reboot','policy','schedule','exit')
 REQUIRED={'preview24':'sync','apply24':'sync','auto24':'sync','undo24':'sync','diagnose':'diagnose','pick':'pick','sync':'sync','check':'update','install':'update','rollback':'update','restart':'restart','reboot':'reboot'}
 
 def rights(a):
@@ -2818,21 +2973,26 @@ def worker():
                         except socket.timeout:
                             if own()!=addr:break
                             continue
-                        with conn:
-                            if peer[0]!=a['ip'] or a!=read(ACCESS,{}):continue
-                            try:
-                                conn.settimeout(4)
-                                with ctx.wrap_socket(conn,server_side=True) as s:
-                                    x=receive(s)
-                                    if not hmac.compare_digest(digest(x.pop('token')),a['hash']):continue
-                                    out=queue.Queue()
-                                    jobs.put_nowait((x,a,out,time.monotonic()+3))
-                                    transfer(s,out.get(timeout=4))
-                            except Exception:pass
+                        import beryl_exit
+                        if peer[0]!=a['ip']:conn.close();continue
+                        beryl_exit.spawn(conn,handle_peer,ctx,a)
         except Exception:pass
         time.sleep(3)
 
-def call(node,x):
+def handle_peer(conn,ctx,a):
+    import beryl_exit
+    conn.settimeout(4)
+    with ctx.wrap_socket(conn,server_side=True) as s:
+        x=receive(s)
+        if a!=read(ACCESS,{}) or not hmac.compare_digest(digest(x.pop('token')),a['hash']):return
+        if x.get('op')=='exit25':return beryl_exit.serve(s,a)
+        out=queue.Queue()
+        jobs.put_nowait((x,a,out,time.monotonic()+3))
+        transfer(s,out.get(timeout=4))
+
+from contextlib import contextmanager
+@contextmanager
+def open_peer(node,x):
     addr,pin,token=node
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname=False
@@ -2844,12 +3004,16 @@ def call(node,x):
         with ctx.wrap_socket(raw,server_hostname=None) as s:
             if not hmac.compare_digest(hashlib.sha256(s.getpeercert(True)).hexdigest(),pin):raise ValueError()
             transfer(s,dict(x,token=token))
-            return receive(s)
+            yield s
+
+def call(node,x):
+    with open_peer(node,x) as s:return receive(s)
 
 def action(x):
     op=x['op']
     nodes=read(NODES,{})
-    import beryl_sync
+    import beryl_sync,beryl_exit
+    if op=='reserve25':return beryl_exit.configure(x,nodes)
     if op in ('preview24','apply24','undo24','stop24','dns24'):
         return beryl_sync.action(x,nodes)
     if op=='grant':
@@ -2898,7 +3062,7 @@ def action(x):
     try:addr=own()
     except Exception:addr=''
     plans={k:dict(keys=v['keys'],message=read(D/('sync-'+k),'Включено')) for k,v in beryl_sync.plans().items() if k in nodes}
-    return dict(plans=plans,retries=read(P/'dns-retries',1),local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
+    return dict(exit25=beryl_exit.info(),plans=plans,retries=read(P/'dns-retries',1),local=status(True),accessRevision=digest(read(ACCESS,{})),ip=addr,nodes=list(nodes),owner=read(ACCESS,{}).get('ip',''))
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_groups.py" <<'BERYL_FILE'
@@ -4514,7 +4678,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='2.4.0-r1'
+VERSION='2.5.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -17467,7 +17631,7 @@ return view.extend({
   }},label);
   const board23=E('div',{style:'overflow-x:auto;margin:12px 0'}),stamp23=E('small'),names23=new Map();
   let active23=false,timer23,serial23=0;
-  const keys23={schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
+  const keys23={exit:'Резервный выход TCP через мой VPN',schedule:'Расписание',policy:'Политики · DNS, авторезерв, защита',addresses:'Внешние IP',clients:'Список устройств',diagnose:'Диагностика',pick:'Смена сервера',sync:'Синхронизация',update:'Обновление и откат',restart:'Перезапуск VPN',reboot:'Перезагрузка роутера'};
   const fields24={sites:'Личный белый список',groups:'Группы маршрутизации',profiles:'Подписки · только добавление',reserve:'Авторезерв и переход между подписками',dns:'Повторы проверки DNS',protection:'Защита VPN'};
   const names24=keys=>keys.map(k=>fields24[k]).join(', ');
   function sync24(card,ip,r,a){
@@ -17659,6 +17823,18 @@ return view.extend({
     card.append(E('strong',{},(ip||'Этот роутер')+' · '+u.version),E('p',{},r.message),
      E('p',{},'VPN '+trafficFleet(r.usage.vpn)+' · напрямую '+trafficFleet(r.usage.direct)+' · доменов '+c.sites+' · подписок '+c.profiles+' · групп '+c.groups));
     center22(card,ip,r);
+    if(a.exit25 && !ip && a.exit25.ip){
+     card.append(E('p',{},'Резерв TCP · '+a.exit25.ip+' · '+a.exit25.message+' · до '+a.exit25.minutes+' мин за сеанс'),
+      fleetButton('Отключить резерв через роутер',async()=>{await requestFleet({op:'reserve25',ip:''});await loadFleet()}));
+    }
+    if(ip && a.exit25 && r.rights?.includes('exit')){
+     const limit=E('input',{type:'number',min:1,max:120,value:a.exit25.minutes,style:'width:6em'});
+     card.append(E('details',{},[E('summary',{},'Резерв через этот роутер'),E('p',{},'После отказа локального VPN при включённом авторезерве. Только TCP. Расходуется трафик соседа.'),
+      E('label',{},['Лимит сеанса в минутах ',limit]),fleetButton('Назначить резервом',async()=>{
+       if(!limit.checkValidity()||!limit.value||!confirm('Использовать VPN '+ip+' для резервного TCP до '+limit.value+' мин за сеанс?'))return;
+       await requestFleet({op:'reserve25',ip,minutes:Number(limit.value)});await loadFleet()
+      })]));
+    }
     if(!ip)continue;
     const mark=E('input',{type:'checkbox'});
     if(r.rights&&!r.rights.includes('update'))mark.disabled=true;
@@ -17793,7 +17969,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 2.4.0-r1'
+logstep 'Начало установки 2.5.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
