@@ -82,7 +82,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.18.3-r1
+pkgver = 1.19.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -96,7 +96,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.18.3-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.19.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1585,7 +1585,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.18.3-r1'
+VERSION='1.19.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -1922,7 +1922,12 @@ def exits():
     c=trace(proxy)
     return a[0]!=c[0],' · '.join(a)+' → '+' · '.join(c)
 
-def youtube_stream():
+def network_asset(url,route):
+    raw=sp.run(['curl','-q','-4sS','--max-time','7','--max-filesize','524288',*route,
+                '-w','%{http_code}',url],capture_output=True,timeout=9,check=True).stdout
+    return int(raw[-3:]),raw[:-3]
+
+def youtube_stream(network=False):
     page=command('curl','-q','-fsS','-m','8',*youtube_proxy,'--max-filesize','5000000','https://www.youtube.com/watch?v=M7lc1UVf-VE')
     marker=re.search(r'ytInitialPlayerResponse\s*=\s*',page)
     if not marker:return None,'Нет данных плеера YouTube'
@@ -1932,6 +1937,12 @@ def youtube_stream():
     streams=player.get('streamingData',{})
     videos=[f for f in streams.get('formats',[])+streams.get('adaptiveFormats',[]) if f.get('mimeType','').startswith('video/')]
     if not videos:return None,'Плеер не сообщил видеоформаты'
+    if network:
+        if player.get('videoDetails',{}).get('videoId')!='M7lc1UVf-VE':
+            return False,'Плеер не подтвердил тестовый ролик'
+        code,img=network_asset('https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg',youtube_proxy)
+        if code!=200 or len(img)<1024 or not img.startswith(b'\xff\xd8\xff') or not img.endswith(b'\xff\xd9'):
+            return False,f'Обложка YouTube не подтверждена · HTTP {code}'
     for f in videos:
         url=f.get('url','')
         if not re.fullmatch(r'https://[a-z0-9.-]+\.googlevideo\.com/videoplayback\?[!-~]{1,8192}',url):continue
@@ -1942,6 +1953,7 @@ def youtube_stream():
     if not match:return None,'Плеер не сообщил адрес видеосервера'
     code=command('curl','-q','-sS','-m','7',*youtube_proxy,'-o','/dev/null','-w','%{http_code}','https://'+match[1]+'/generate_204')
     if code!='204':return False,'Видеосервер YouTube · HTTP '+code
+    if network:return True,f'VPN · плеер OK · {len(videos)} видеоформатов · обложка JPEG · видеосервер HTTP 204'
     return 'partial',f'Плеер: {len(videos)} видеоформатов · SABR · видеосервер HTTP 204 · нет прямой ссылки для проверки видео'
 
 def resolver():
@@ -2079,11 +2091,28 @@ def custom(h):
 def verdict(code):
     return True if 200<=code<400 else None if code in (401,403,405,429,451,498) else False
 
-def marketplace(host):
+app_packages={'www.wildberries.ru':'com.wildberries.ru','www.avito.ru':'com.avito.android'}
+
+def marketplace(host,network=False):
     rules=b.read('active.json')['routing']['rules']
     domain='domain:'+host.removeprefix('www.')
     if not any(r.get('outboundTag')=='direct' and domain in r.get('domain',[]) for r in rules):
         return False,'Не найдено прямое правило для сайта'
+    if network:
+        code,raw=network_asset('https://'+host+'/.well-known/assetlinks.json',['--noproxy','*'])
+        if code!=200:return False,f'Прямой запрос · assetlinks.json · HTTP {code}'
+        try:links=json.loads(raw)
+        except ValueError:links=[]
+        if isinstance(links,list):
+            for entry in links:
+                if not isinstance(entry,dict):continue
+                target=entry.get('target')
+                if not isinstance(target,dict):continue
+                fingerprints=target.get('sha256_cert_fingerprints')
+                if (target.get('namespace')=='android_app' and target.get('package_name')==app_packages[host]
+                    and isinstance(fingerprints,list) and any(isinstance(v,str) and re.fullmatch(r'(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2}',v) for v in fingerprints)):
+                    return True,'Напрямую · HTTP 200 · assetlinks.json · '+app_packages[host]
+        return False,'Не подтверждена привязка приложения · assetlinks.json'
     # Read a bounded response. A redirect or a challenge with HTTP 200 is insufficient.
     raw=sp.run(['curl','-q','-4sS','--noproxy','*','--max-time','7','--max-filesize','4194304',
                 '-w','\n%{http_code} %{content_type}','https://'+host+'/'],capture_output=True,timeout=9,check=True).stdout
@@ -2133,16 +2162,21 @@ def main(mode,host):
         add('VPN','HTTPS через VPN',lambda:internet(True),True)
         add('Через VPN','YouTube',youtube,True)
         add('Напрямую','Ozon',ozon,True)
-        if mode=='full':
+        if mode in ('full','network'):
             add('Интернет','Пинг Quad9',ping)
             for name,fn in [('Сервер VPN',endpoint),('IP и страна',exits),('Выход DNS',dnsroute),('Резолвер DNS',resolver),('Защита IPv6',ipv6),('Авторезерв',reserve)]:
                 add('VPN',name,fn,True)
             for name,fn in [('Процессор',cpu),('Температура',temp),('Память',ram),('Хранилище',disk),('Время работы',uptime),('Устройства',clients),('Белые списки',age),('Дубликаты DNS',dnsrules)]:
                 add('Роутер',name,fn)
-            add('Через VPN','Видео YouTube',youtube_stream,True)
+            if mode=='network':
+                add('Через VPN','YouTube · плеер и видеосервер',lambda:youtube_stream(True),True)
+            else:add('Через VPN','Видео YouTube',youtube_stream,True)
             add('Через VPN','Видео MP4 · MDN',video,True)
             for tunnel,sites in [(True,{'YouTube CDN':'redirector.googlevideo.com','Instagram':'www.instagram.com','Facebook':'www.facebook.com','ChatGPT':'chatgpt.com','Telegram':'telegram.org','WhatsApp':'www.whatsapp.com','Discord':'discord.com','Netflix':'www.netflix.com','Spotify':'open.spotify.com'}),(False,{'Wildberries':'www.wildberries.ru','Яндекс':'ya.ru','VK':'vk.com','Госуслуги':'www.gosuslugi.ru','Сбербанк':'www.sberbank.ru','Т-Банк':'www.tbank.ru','Кинопоиск':'www.kinopoisk.ru','Авито':'www.avito.ru'})]:
                 for label,h in sites.items():
+                    if mode=='network' and h in app_packages:
+                        add('Напрямую',label+' · связь с сайтом',lambda h=h:marketplace(h,True),True)
+                        continue
                     add('Через VPN' if tunnel else 'Напрямую',label,lambda h=h,t=tunnel:service(h,t),tunnel)
             add('Интернет','Загрузка',lambda:speed(False))
             add('Интернет','Отдача',lambda:speed(True))
@@ -2605,8 +2639,8 @@ try:
    ok=beryl_diag.browser_result(args.get('country'),args.get('name'),args['action']=='browser_ok')
    print(json.dumps({} if ok else {'error':'stale'}))
    sys.exit()
-  if args.get('action') in ('diagnose','diagnose_full','diagnose_site'):
-   mode={'diagnose':'quick','diagnose_full':'full','diagnose_site':'site'}[args['action']]
+  if args.get('action') in ('diagnose','diagnose_full','diagnose_network','diagnose_site'):
+   mode={'diagnose':'quick','diagnose_full':'full','diagnose_network':'network','diagnose_site':'site'}[args['action']]
    try: host=beryl_diag.hostname(args['name']) if mode=='site' else ''
    except Exception:
     print('{"error":"domain"}')
@@ -2895,7 +2929,8 @@ return view.extend({
    }catch(e){note14.textContent='Нет ответа от службы.'}
    finally{pending14=false}
   }
-  const quick14=btn14('Быстрая проверка',()=>launch14('quick'),true);
+  const quick14=btn14('Быстрая проверка',()=>launch14('quick'));
+  const network14=btn14('Сеть · 43 проверки',()=>launch14('network'),true);
   const full14=btn14('Полная проверка',()=>launch14('full'));
   const site14=btn14('Проверить сайт',()=>launch14('site'));
   const copy14=btn14('Копировать отчёт',async()=>{
@@ -2903,8 +2938,8 @@ return view.extend({
    catch(e){const area=E('textarea',{readonly:'readonly',rows:6,style:'width:100%'});area.value=plain14;note14.replaceChildren(area);area.select();note14.appendChild(E('span',{},'Скопируйте выделенный текст вручную.'))}
   });
   const diag=E('div',{class:'cbi-section'},[E('h3',{},'Диагностика подключения'),
-   E('div',{style:group},[quick14,full14,copy14]),progress,
-   E('p',{},'Быстрая — 7 проверок. Полная обращается к внешним сервисам и измеряет скорость напрямую через Cloudflare (2 МБ вниз, 512 КиБ вверх). Результат — оценка короткой передачи.'),
+   E('div',{style:group},[quick14,network14,full14,copy14]),progress,
+   E('p',{},'Быстрая — 7 проверок. «Сеть» автоматически проверяет плеер, обложку и видеосервер YouTube, а также файлы привязки приложений Wildberries и Авито. Для проверки видео и главных страниц выберите «Полная проверка». Каждый из двух расширенных режимов обращается к внешним сервисам и измеряет скорость напрямую через Cloudflare (2 МБ вниз, 512 КиБ вверх). Результат — оценка короткой передачи.'),
    E('div',{style:group},[domain14,site14]),E('p',{},'Сайт — HTTPS по первому публичному IPv4. Маршрут рассчитан по активным правилам. Путь и параметры не нужны.'),
    note14,report,archive,E('p',{},'Сервисы проверяются по HTTPS через указанный выход. Это не проверка входа в аккаунт или воспроизведения. DNS и IPv6 проверяются на роутере. Клиентские DNS и VPN могут менять маршрут.')]);
   function advice14(n,v){
@@ -2934,14 +2969,14 @@ return view.extend({
    const key=JSON.stringify(d)+'/'+view14;
    if(snapshot14===key)return;
    snapshot14=key;
-   [quick14,full14,site14].forEach(el=>el.disabled=!!d.running);
+   [quick14,network14,full14,site14].forEach(el=>el.disabled=!!d.running);
    history14=d.history||[];
    const a=history14[view14-1]||d,rows=a.rows||{},plan=a.plan||[],items=Object.values(rows);
    const manual=a.manual||{},confirmed=Object.keys(rows).filter(n=>rows[n][0]==='partial'&&manual[n]).length;
    const auto=items.filter(x=>x[0]===true).length,count=auto+confirmed,fail=items.filter(x=>x[0]===false).length;
    const partial=items.filter(x=>x[0]==='partial').length-confirmed;
    const score='Успешно '+count+'/'+plan.length+(confirmed?' (автоматически '+auto+', вручную '+confirmed+')':'');
-   const modeName=x=>({quick:'Быстрая',full:'Полная',site:'Сайт'})[x.mode]||'';
+   const modeName=x=>({quick:'Быстрая',full:'Полная',network:'Сеть',site:'Сайт'})[x.mode]||'';
    progress.textContent=a.error||(a.running?'Проверено '+items.length+' из '+(plan.length||'…'):!plan.length?'Выберите проверку':
     [view14?'История':'',modeName(a),a.time,a.server,score,'Ошибок '+fail,partial?'Частично '+partial:'','Замечаний '+(items.length-count-fail-partial)].filter(Boolean).join(' · '));
    copy14.disabled=!plan.length||!!a.running;
@@ -3260,7 +3295,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.18.3-r1'
+logstep 'Начало установки 1.19.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices; do
