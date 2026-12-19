@@ -24,7 +24,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=b665d032be5cd8bb34764b8cc1ad0a50475bd7fcf93921794f3db0cd7293707a
+sha=2ced855e4c5c046681d0533b4f6843eefbea053ccd1b055673a89181deb753b0
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt with apk
@@ -144,7 +144,7 @@ def build(name,tree,deps):
             with f.open('rb') as src: tar.addfile(meta,src)
     payload=gzip.compress(data.getvalue(),mtime=0)
     info=f"""pkgname = {name}
-pkgver = 1.31.0-r2
+pkgver = 1.32.0-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -158,7 +158,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-1.31.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-1.32.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -793,8 +793,8 @@ try:
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
 threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
-import beryl_telegram,beryl_vendor,beryl_storage
-for work in (beryl_telegram.worker,beryl_vendor.worker,beryl_storage.worker):
+import beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
+for work in (beryl_telegram.worker,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
     threading.Thread(target=work,daemon=True).start()
 server.serve_forever()
 BERYL_FILE
@@ -1030,11 +1030,14 @@ def prepare(cfg,personal=None,choices=None):
     cfg['outbounds'].append(dict(cfg['outbounds'][0],tag='health-out'))
     rules[:]=[r for r in rules if r.get('inboundTag')!=['health']]
     rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'health-out'})
+    rules[:]=[r for r in rules if not (r.get('outboundTag','').startswith('pin-auto-') or (r.get('domain') and r.get('outboundTag')=='proxy' and not r.get('inboundTag')))]
     sites.merge(rules,sites.load() if personal is None else personal)
     devices.prepare(cfg,devices.config() if choices is None else choices)
     group_signature=features.signature()
     items=features.groups()
     missing=features.prepare(cfg,items)
+    import beryl_balance
+    beryl_balance.prepare(cfg)
     if D.is_dir():save('group-next',dict(key=group_signature,missing=missing))
     for rule in rules:
         rule.pop('ruleTag',None)
@@ -1334,7 +1337,7 @@ import base64,gzip,hashlib,hmac,io,json,os,secrets,subprocess as sp,sys,tempfile
 from datetime import date
 import beryl_devices as dev,beryl_plus as plus,beryl_groups,beryl_sites
 from beryl_devices import D,P,read,write,atomic
-FILES=('settings','preferences','sites','devices','switches','ts-history.json','via.json','groups.json','protection.json','link.json','usage.gz')
+FILES=('settings','preferences','sites','devices','switches','ts-history.json','via.json','groups.json','protection.json','link.json','balance.json','usage.gz')
 LIMIT=4194304
 SIZE=12000
 
@@ -1357,6 +1360,9 @@ def validate(data):
     import beryl_features
     beryl_features.validate(data.get('groups.json',[]))
     import beryl_link
+    if 'balance.json' in data:
+        import beryl_balance
+        beryl_balance.validate(data['balance.json'])
     if 'link.json' in data:beryl_link.validate(data['link.json'])
     if 'preferences' in data:plus.validate(data['preferences'])
     if beryl_sites.normalize('\n'.join(data['sites']))!=data['sites']:raise ValueError()
@@ -1478,6 +1484,163 @@ def action(op,x):
                 sp.Popen([sys.executable,'-B',__file__],stdin=f,stdout=sp.DEVNULL,stderr=sp.DEVNULL,start_new_session=True)
         return dict(ok=True,count=len(data['settings']['profiles']),days=len(data['usage.gz']))
 if __name__=='__main__':restore(json.load(sys.stdin))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_balance.py" <<'BERYL_FILE'
+"""Experimental, opt-in TCP distribution with sticky service exits."""
+import json,hashlib,time,subprocess as sp
+from beryl_devices import D,P,read,write
+from beryl_plus import guard
+import beryl_sites
+FILE=P/'balance.json'
+PLAN=D/'balance-plan'
+DEFAULT=dict(enabled=False,pool=[],services=[],fixed=[],floor=10,split=True,unknown=False)
+SERVICES={
+ 'YouTube':('https://www.youtube.com/generate_204',['youtube.com','youtu.be','googlevideo.com','ytimg.com','youtube-nocookie.com','youtubei.googleapis.com','youtube.googleapis.com','yt3.ggpht.com']),
+ 'Netflix':('https://www.netflix.com/',['netflix.com','nflxvideo.net','nflximg.net','nflxso.net','nflxext.com']),
+ 'Spotify':('https://open.spotify.com/',['spotify.com','scdn.co','spotifycdn.com']),
+ 'ChatGPT':('https://chatgpt.com/',['chatgpt.com','openai.com','oaistatic.com','oaiusercontent.com']),
+ 'Instagram':('https://www.instagram.com/',['instagram.com','cdninstagram.com']),
+ 'Telegram':('https://telegram.org/',['telegram.org','t.me','telegram.me','telesco.pe'])}
+FIXED=['paypal.com','stripe.com','apple.com','icloud.com','accounts.google.com','login.live.com','microsoftonline.com','visa.com','mastercard.com','sberbank.ru','tbank.ru','gosuslugi.ru','bank.ru','alfabank.ru']
+def config():return read(FILE,DEFAULT)
+def validate(x):
+    if set(x)!=set(DEFAULT) or any(type(x[k])!=bool for k in ('enabled','split','unknown')):raise ValueError()
+    if type(x['floor'])!=int or not 0<=x['floor']<=90:raise ValueError()
+    if not all(type(x[k])==list for k in ('pool','fixed','services')):raise ValueError()
+    if len(x['pool'])>4 or len(x['services'])>len(SERVICES) or not set(x['services'])<=SERVICES.keys():raise ValueError()
+    if len(x['fixed'])>80 or beryl_sites.normalize('\n'.join(x['fixed']))!=x['fixed']:raise ValueError()
+    for pair in x['pool']:
+        if type(pair)!=list or len(pair)!=2 or not all(isinstance(s,str) and 0<len(s)<=200 for s in pair):raise ValueError()
+    if len(set(map(tuple,x['pool'])))!=len(x['pool']):raise ValueError()
+    if x['enabled'] and (len(x['pool'])<(2 if x['split'] else 1) or not (x['split'] or x['services'])):raise ValueError()
+def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True).encode()).hexdigest()
+def key(x):
+    cfg=read(P/'settings',{})
+    return digest([x,cfg.get('profiles',{}),read(P/'via.json',{})])
+def allowed(q,x,now):
+    if q.get('expire') and q['expire']<=now:return 'Срок истёк'
+    if not q.get('total') or q.get('download') is None or q.get('upload') is None:
+        return '' if x['unknown'] else 'Квота неизвестна'
+    return 'Порог квоты' if (q['download']+q['upload'])*100>=q['total']*(100-x['floor']) else ''
+def measure(port,service):
+    try:
+        r=sp.run(['curl','-q','-s','--noproxy','','--proxy','socks5h://127.0.0.1:'+str(port),'-m','5','-o','/dev/null','-w','%{http_code} %{time_starttransfer}',SERVICES[service][0]],capture_output=True,timeout=7,check=True)
+        status,delay=r.stdout.split()
+        if 200<=int(status)<400:return max(1,round(float(delay)*1000))
+    except Exception:pass
+def select(x,rows,old):
+    good=[i for i,r in enumerate(rows) if r['ok']]
+    routes={}
+    for service in x['services']:
+        options=[i for i in good if rows[i]['ms'].get(service)]
+        if not options:continue
+        prev=old.get(service)
+        routes[service]=prev if prev in options else min(options,key=lambda i:rows[i]['ms'][service])
+    return dict(pool=good if x['split'] else [],services=routes)
+def scan(x,identity,prev):
+    import beryl_catalog as catalog,beryl_health as h,beryl_features as f
+    cfg=catalog.config()
+    rows=[]
+    for profile,name in x['pool']:
+        if key(config())!=identity:return
+        row=dict(ok=False,ms={},reason='Недоступен')
+        rows.append(row)
+        try:
+            chain=f.resolve(dict(profile=profile,server=name))
+            profiles=[profile]
+            if len(chain)>1:profiles.append(read(P/'via.json',{})['via_profile'])
+            for owner in profiles:
+                entries=catalog.read(cfg['profiles'][owner]).get('entries') or [{}]
+                reason=allowed(entries[0].get('quota') or {},x,time.time())
+                if reason:
+                    row['reason']=reason;break
+            else:
+                def test(port):
+                    row['ms']={s:measure(port,s) for s in x['services']}
+                    return True
+                with guard('work.lock'):
+                    if key(config())!=identity:return
+                    entries=catalog.read(cfg['profiles'][profile]).get('entries') or (h.load() if profile==cfg['current'] else [])
+                    proxy=entries[catalog.b.options([e['name'] for e in entries])[name]]['proxy']
+                    if h.candidate(proxy,name,profile,test):
+                        row.update(ok=True,reason='HTTPS OK',fingerprint=digest(chain))
+        except Exception:continue
+    if key(config())!=identity:return
+    plan=select(x,rows,prev.get('services',{}))
+    write(PLAN,dict(plan,key=identity,rows=rows,time=int(time.time())))
+def worker():
+    while True:
+        time.sleep(5)
+        try:
+            x=config()
+            if not x['enabled'] or not (D/'armed').exists():continue
+            k=key(x);old=read(PLAN,{})
+            if old.get('key')!=k:old={}
+            if time.time()-old.get('time',0)<900 and not (D/'balance-force').exists():continue
+            (D/'balance-force').unlink(missing_ok=True)
+            with guard('balance.lock'):scan(x,k,old)
+        except Exception:time.sleep(30)
+def state():
+    x=config()
+    p=read(PLAN,{}) if x['enabled'] else {}
+    if p and (p.get('key')!=key(x) or not 0<=time.time()-p['time']<2100):p={}
+    return x,p
+def status():
+    x,p=state()
+    lock=guard('balance.lock',False)
+    if lock:lock.close()
+    return dict(config=x,plan=p,busy=not lock,services=list(SERVICES))
+def signature():
+    x,p=state()
+    return digest([x,p.get('pool'),p.get('services'),[r.get('fingerprint') for r in p.get('rows',[])]])
+def save(x):
+    validate(x)
+    if x['enabled']:
+        import beryl_features as f
+        for profile,name in x['pool']:f.resolve(dict(profile=profile,server=name))
+    write(FILE,x)
+    if x['enabled']:(D/'balance-force').touch()
+    else:
+        PLAN.unlink(missing_ok=True)
+        (D/'balance-force').unlink(missing_ok=True)
+def ranges(index,count):
+    return ','.join('%d-%d'%(i*256+1,min((i+1)*256,65535)) for i in range(index,256,count))
+def prepare(cfg):
+    import beryl_features as f,beryl_devices as dev,beryl_link as link
+    x,p=state()
+    if not p:return
+    rules=cfg['routing']['rules']
+    pos=next(i for i,r in enumerate(rules) if r.get('network')=='tcp,udp' and r['outboundTag']=='proxy' and not r.get('inboundTag'))
+    tags={}
+    for i in sorted(set(p['pool'])|set(p['services'].values())):
+        owner,name=x['pool'][i]
+        try:
+            chain=f.resolve(dict(profile=owner,server=name))
+            if digest(chain)!=p['rows'][i]['fingerprint']:raise ValueError()
+        except Exception:
+            (D/'balance-force').touch()
+            continue
+        tag='pin-auto-'+digest([owner,name,chain])[:20]
+        proxy=dict(link.tune(chain[0]),tag=tag)
+        if len(chain)>1:
+            relay=tag+'-relay'
+            cfg['outbounds'].append(dict(link.tune(chain[1]),tag=relay))
+            stream=proxy['streamSettings']
+            proxy['streamSettings']=dict(stream,sockopt=dict(stream['sockopt'],dialerProxy=relay))
+        cfg['outbounds'].append(proxy)
+        dev.identify28(tag,owner,name)
+        tags[i]=tag
+    auto=[]
+    def domains(names,target):
+        auto.append(dict(type='field',domain=['domain:'+n for n in names],outboundTag=target))
+    domains(FIXED+x['fixed'],'proxy')
+    for s,(_,names) in SERVICES.items():
+        domains(names,tags.get(p['services'].get(s),'proxy'))
+    pool=[tags[i] for i in p['pool'] if i in tags]
+    for i,tag in enumerate(pool):
+        auto.append(dict(type='field',network='tcp',sourcePort=ranges(i,len(pool)),outboundTag=tag))
+    rules[pos:pos]=auto
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_bench.py" <<'BERYL_FILE'
@@ -1841,6 +2004,7 @@ def sample(data,stats,identity,keys,now,today,flows=None):
             elif key in ('guest','other'):label=key
             else:continue
         elif side=='outbound':
+            if key.startswith('pin-') and key.endswith('-relay'):continue
             if key=='direct':label='direct'
             elif key=='proxy' or key.startswith(('pin-','live-')):label='vpn'
             else:continue
@@ -2072,7 +2236,8 @@ def resolve(x):
     return beryl_via.route(proxy,profile,name)
 
 def signature():
-    return hashlib.sha256(json.dumps([groups(),read(P/'via.json',{})],sort_keys=True).encode()).hexdigest()
+    import beryl_balance
+    return hashlib.sha256(json.dumps([groups(),read(P/'via.json',{}),beryl_balance.signature()],sort_keys=True).encode()).hexdigest()
 
 def prepare(cfg,items):
     rules=cfg['routing']['rules']
@@ -2149,6 +2314,7 @@ def configure(reset):
         if reset:backup.unlink()
 
 def state():
+    import beryl_balance
     bench=read(D/'benchmark',{})
     if bench.get('running'):
         import beryl_plus
@@ -2156,7 +2322,7 @@ def state():
         if guard:
             guard.close()
             bench=dict(error=True)
-    return dict(groups=groups(),groupStatus=read(D/'group-status',{}),groupKey=signature(),
+    return dict(balance=beryl_balance.status(),groups=groups(),groupStatus=read(D/'group-status',{}),groupKey=signature(),
                 agh=adguard(),bench=bench)
 
 def save_groups(items):
@@ -3038,7 +3204,10 @@ def state():
         series=h.get('series',[]) if 0<=time.monotonic()-h.get('at',-60)<18 else [])
 
 def action(op,x):
-    if op=='link':
+    if op=='balance':
+        import beryl_balance
+        beryl_balance.save(x)
+    elif op=='link':
         import beryl_link
         beryl_link.validate(x)
         write(P/'link.json',x)
@@ -3572,7 +3741,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='1.31.0-r2'
+VERSION='1.32.0-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -16027,6 +16196,7 @@ return view.extend({
   function show25(s,groups){
    const f=s.plus?.features;if(!f)return;
    const pairs=groups.flatMap(g=>g.names.map(n=>[g.profile,n]));
+   draw32(f,pairs);
    if(!loaded25||JSON.stringify(pairs)!==JSON.stringify(pairs25)){
     if(!loaded25)draft25=JSON.parse(JSON.stringify(f.groups));
     loaded25=true;pairs25=pairs;editor25();
@@ -16350,6 +16520,75 @@ return view.extend({
    E('p',{},'Для разовой копии пароль не сохраняется. Расписание хранит пароль на роутере для root. Храните отдельную копию пароля. Подготовьте пустой каталог с правами записи, чтения и переименования.'),
    E('div',{style:group},[action31('Отправить копию','upload'),action31('Сохранить расписание NAS','schedule'),action31('Отключить расписание NAS','disable'),action31('Обновить результат','status')]),
    E('p',{},'Для восстановления скачайте .kvpn с NAS, выберите файл в разделе «Резервная копия» и проверьте его перед импортом.')]);
+  const exp32=E('div',{style:box23}),choices32=E('div'),services32=E('div'),result32=E('div'),note32=E('p',{'aria-live':'polite'});
+  const check32=()=>E('input',{type:'checkbox'});
+  const enabled32=check32(),split32=check32(),unknown32=check32(),floor32=E('input',{type:'number',min:0,max:90,'aria-label':'Резерв квоты, %'});
+  const fixed32=E('textarea',{rows:3,style:'width:100%',placeholder:'example.org','aria-label':'Всегда через основной сервер'});
+  let draft32=null,signature32='';
+  function draw32(f,pairs){
+   const b=f.balance;if(!b)return;
+   const c=b.config,p=b.plan;
+   if(!draft32){
+    draft32=JSON.parse(JSON.stringify(c));
+    enabled32.checked=c.enabled;split32.checked=c.split;unknown32.checked=c.unknown;floor32.value=c.floor;fixed32.value=c.fixed.join('\n');
+    signature32='';
+    services32.replaceChildren(...b.services.map(service=>{
+     const check=check32();check.checked=c.services.includes(service);
+     check.onchange=()=>{draft32.services=draft32.services.filter(k=>k!==service);if(check.checked)draft32.services.push(service)};
+     return E('label',{style:'display:inline-flex;gap:6px;padding:8px'},[check,service])
+    }));
+   }
+   if(signature32!==JSON.stringify(pairs)){
+    signature32=JSON.stringify(pairs);
+    const available=new Map([...pairs,...draft32.pool].map(pair=>[JSON.stringify(pair),pair]));
+    choices32.replaceChildren(...Array.from(available,([key,pair])=>{
+     const check=check32(),match=v=>JSON.stringify(v)===key;
+     check.checked=draft32.pool.some(match);
+     check.onchange=()=>{
+      if(check.checked&&draft32.pool.length>=4){check.checked=false;note32.textContent='Выберите максимум четыре узла.';return}
+      draft32.pool=draft32.pool.filter(v=>!match(v));if(check.checked)draft32.pool.push(pair);
+     };
+     return E('label',{style:'display:flex;align-items:center;gap:7px;padding:8px;border-bottom:1px solid #8883'},[check,pair[1]+' · '+pair[0]+(pairs.some(match)?'':' · отсутствует')])
+    }));
+   }
+   const name=i=>c.pool[i]?.slice().reverse().join(' · ')||'Основной сервер';
+   const applied=f.groupStatus?.key===f.groupKey&&!f.groupStatus?.error;
+   const info=[E('strong',{},!last.enabled?'VPN выключен':f.groupStatus?.error?'Ошибка применения. Повторим автоматически.':!c.enabled?(applied?'Выключено':'Ожидание отключения правил…'):b.busy?'Проверка туннелей…':!p.rows?'Ожидание проверки':!applied?'Ожидание применения правил':'Правила применены')];
+   if(c.enabled&&p.rows){
+    info.push(E('p',{},'Замер '+new Date(p.time*1000).toLocaleString()+' · узлов для TCP '+p.pool.length));
+    p.rows.forEach((v,i)=>info.push(E('div',{},name(i)+' · '+v.reason)));
+    for(const s of c.services){
+     const i=p.services[s],ms=p.rows[i]?.ms?.[s];
+     info.push(E('p',{},s+' → '+name(i)+(ms?' · '+ms+' мс':' · нет подтверждённого кандидата')));
+    }
+   }
+   result32.replaceChildren(...info);
+  }
+  const save32=btn23('Применить и проверить',async()=>{
+   if(!draft32)return;
+   const c={...draft32,enabled:enabled32.checked,split:split32.checked,unknown:unknown32.checked,floor:Number(floor32.value),fixed:Array.from(new Set(fixed32.value.split(/\s+/).filter(Boolean).map(s=>s.toLowerCase())))};
+   if(c.enabled&&(c.pool.length<(c.split?2:1)||(!c.split&&!c.services.length))){note32.textContent='Для распределения нужны 2–4 узла. Для выбора страны отметьте сервис и хотя бы один узел.';return}
+   if(!floor32.value||!floor32.checkValidity()){note32.textContent='Укажите резерв от 0 до 90%.';return}
+   try{
+    await api23('balance',c);draft32=null;update(await state(),false);
+    note32.textContent=c.enabled?'Сохранено. Проверки идут в фоне.':'Запрошено отключение. Действующие соединения завершаются на прежних узлах.';
+   }catch(e){note32.textContent='Проверьте домены и доступность выбранных серверов в подписке.'}
+  });
+  const off32=btn23('Отключить балансировку',async()=>{
+   await api23('balance',{...last.plus.features.balance.config,enabled:false});draft32=null;update(await state(),false);note32.textContent='Запрошено отключение. Дождитесь статуса «Выключено».';
+  });
+  exp32.append(E('h3',{},'Балансировка · экспериментальная'),result32,
+   E('p',{},'Приоритет у правил устройств, ручных групп и белых списков. Действующие соединения сохраняются. При отсутствии подходящих узлов используется основной маршрут VPN.'),
+   E('label',{style:'display:block'},[enabled32,' Включить автоматические маршруты']),
+   E('label',{style:'display:block'},[split32,' Распределять новые TCP-соединения по исходным портам']),
+   E('h4',{},'Серверы и страны · до четырёх'),choices32,
+   row('Резерв квоты, %',floor32),E('label',{},[unknown32,' Разрешить подписки с неизвестной квотой']),
+   E('p',{},'Квоты берутся из последнего обновления подписок. Порог действует только на автоматический выбор. Цепочка расходует обе подписки.'),
+   E('h4',{},'Автоматический выбор страны по сервису'),services32,
+   E('p',{},'Раз в 15 минут роутер проверяет HTTPS через выбранные узлы. Доступный выход сохраняется. Остальные перечисленные сервисы остаются на основном сервере. Проверки расходуют трафик.'),
+   row('Всегда через основной сервер',fixed32),
+   E('p',{},'Добавьте домены банков и других сервисов с привязкой к IP, по одному в строке. Поддомены включаются. Для точного выбора нужна видимость домена.'),
+   note32,E('div',{style:group},[save32,off32]));
   const pages=[
    ['Обзор',[ipBlock,summary,alert26,timeline24,dashboard,E('div',{style:group},[shortcut('Выбрать сервер',1),shortcut('Настроить подписку',2),shortcut('Диагностика',4)])]],
    ['Серверы',[filters29,row('Сервер',nodes),route27,E('div',{style:group},[test,info]),starsBox,reserve23,subgroups,quality27,
@@ -16361,7 +16600,7 @@ return view.extend({
    ['Устройства',[devicesBox,E('small',{},'Для устройств без имени показан производитель по IEEE. Тег «Виртуальный» включает приватные адреса телефонов и локально назначенные MAC. Он не подтверждает наличие виртуальной машины.')]],
    ['Статистика',[statsBox]],
    ['Tailscale',[tsBox]],
-   ['Настройки',[updates,box31,time23,backup23,server31]],['Журнал',[journal]],['Защита',[protection26]],['Telegram',[tgBox30]]
+   ['Настройки',[updates,box31,time23,backup23,server31]],['Журнал',[journal]],['Защита',[protection26]],['Telegram',[tgBox30]],['Балансировка',[exp32]]
   ];
   const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
   const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
@@ -16372,7 +16611,7 @@ return view.extend({
    tsActive=pages[index][0]==='Tailscale';
    active16=['Устройства','Статистика'].includes(pages[index][0])?pages[index][0]:'';
    if(active16)poll16();
-   vpnActions.style.display=tsActive||active16||pages[index][0]==='Telegram'?'none':'block';
+   vpnActions.style.display=tsActive||active16||['Telegram','Балансировка'].includes(pages[index][0])?'none':'block';
    if(tsActive)tsCall('status');else tsHide();
    panels.forEach((panel,i)=>{
     panel.style.display=i===index?'block':'none';
@@ -16418,7 +16657,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 1.31.0-r2'
+logstep 'Начало установки 1.32.0-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
