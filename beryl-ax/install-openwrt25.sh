@@ -37,7 +37,7 @@ if [ "$edition" = --light ]; then
  ltmp=$(mktemp /tmp/kol-light.XXXXXX)
  trap 'rm -f "$ltmp"' EXIT
  wget -qO "$ltmp" https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-light.sh || die 'Не удалось скачать Light'
- [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '6d798146559494afa8dae240659b55402f0d684b149cb5980c714180c100b171' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
+ [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '3e4272c3edc7e4fd00e3c77b5f5e78e60953c41abe8e8ee76882d698a0302f4c' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
  sh "$ltmp" "$@"
  exit
 fi
@@ -240,7 +240,7 @@ base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:4]==['1'] and not ipk
 python_deps=sys.argv[4] if not ipk and len(sys.argv)>4 else 'python3'
-version='3.2.6-r1'
+version='3.2.7-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -285,7 +285,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 3.2.6-r1
+pkgver = 3.2.7-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -299,7 +299,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-3.2.6-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-3.2.7-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root',python_deps+' xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -313,7 +313,10 @@ start() {
  start-stop-daemon -S -b -m -p /var/run/beryl.pid -x /usr/bin/python3 -- -B /usr/libexec/beryl-panel.py
 }
 stop() {
- /etc/init.d/beryl-doh stop 2>/dev/null || :
+ # Keep the encrypted resolvers and dnsmasq's no-resolv file across upgrades.
+ if [ "${1:-}" != upgrade ]; then
+  /etc/init.d/beryl-doh stop 2>/dev/null || :
+ fi
  start-stop-daemon -K -p /var/run/beryl.pid
  sleep 2
  /usr/libexec/beryl-fw stop
@@ -6480,7 +6483,7 @@ import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp,
 from pathlib import Path
 
 from beryl_build import LIGHT
-VERSION='3.2.6-r1'
+VERSION='3.2.7-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -25272,7 +25275,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 3.2.6-r1'
+logstep 'Начало установки 3.2.7-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
@@ -25283,7 +25286,7 @@ if [ "$pm" = opkg ]; then
 else apk --no-network --allow-untrusted add "$W"/*.apk; fi
 logstep 'Пакеты установлены'
 if [ -n "$oldpid" ] && [ -f "/proc/$oldpid/cmdline" ] && grep -aq 'beryl-panel.py' "/proc/$oldpid/cmdline"; then
- /etc/init.d/beryl stop || :
+ /etc/init.d/beryl stop upgrade || die 'Не удалось остановить панель для обновления'
  n=0
  while kill -0 "$oldpid" 2>/dev/null; do
   n=$((n+1))
