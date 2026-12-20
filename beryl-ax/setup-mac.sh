@@ -34,7 +34,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=00d8f42b7ccea9278cb085e82dc79ed9bdb7cd0ea828dd3ef3175d11d6f9642c
+sha=da258ddb12ad0c4f03c0db92e6799e3373fdaea5a20eb7d95f49ff459900f3d2
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -75,7 +75,7 @@ if [ "$edition" = --light ]; then
  ltmp=$(mktemp /tmp/kol-light.XXXXXX)
  trap 'rm -f "$ltmp"' EXIT
  wget -qO "$ltmp" https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-light.sh || die 'Не удалось скачать Light'
- [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '8be37f1cc8a9af5494c676fc2c017b2f81bba500514b6b8edb3c637858f06652' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
+ [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '698f9981eb305fa798f4b77eadff30cbf1d73a0606853ab3eee4588355130866' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
  sh "$ltmp" "$@"
  exit
 fi
@@ -104,6 +104,11 @@ esac
 if [ "$with_ts" = 1 ] && [ "$compact" != 1 ]; then die '--with-tailscale применяется только на Cudy'; fi
 echo "Модель: $model"
 pm=apk
+python_deps=python3
+case "$board:$release" in
+ glinet,mt3000-snand:25.12.*|glinet,gl-mt3000:25.12.*|glinet,mt3000:25.12.*)
+  python_deps='python3-light python3-codecs python3-decimal python3-logging python3-lzma python3-openssl python3-urllib python3-uuid' ;;
+esac
 case "$release" in
  24.10.*)
   [ "$model" = 'Beryl AX (GL-MT3000)' ] || compat 'Ветка 24.10 проверялась только для Beryl AX'
@@ -237,7 +242,7 @@ if [ "$mode" != --build-only ]; then
  fi
  echo "LAN $lan ($ip). Проверка пройдена."
  [ "$mode" != --check ] || exit 0
- deps='python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
+ deps="$python_deps xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file"
  if [ "$compact" = 1 ]; then deps=$(echo "$deps" | sed 's/xray-core dnscrypt-proxy2/xz/'); fi
  if [ "$build" = full ] && { [ "$compact" != 1 ] || [ "$with_nas" = 1 ] || [ -s /etc/beryl/nas.json ]; }; then
   deps="$deps openssh-client openssh-keygen openssh-sftp-client"
@@ -271,8 +276,9 @@ cat > "$W/apk-builder.py" <<'BERYL_FILE'
 import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
-compact=sys.argv[3:]==['1'] and not ipk
-version='3.2.4-r1'
+compact=sys.argv[3:4]==['1'] and not ipk
+python_deps=sys.argv[4] if not ipk and len(sys.argv)>4 else 'python3'
+version='3.2.5-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -317,7 +323,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 3.2.4-r1
+pkgver = 3.2.5-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -331,8 +337,8 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-3.2.4-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
-build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
+    (base/(name+'-3.2.5-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+build('beryl-vpn','root',python_deps+' xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
 mkdir -p "$W/root/etc/init.d"
@@ -5678,7 +5684,8 @@ def footprint(root=Path('/')):
         code.extend((root/d).glob(pattern))
     sizes={'Программы и LuCI':measure(code,seen)}
     for label,path in [('Настройки и статистика','etc/beryl'),('Обновления и резерв','etc/kolynchek-update'),
-                       ('База производителей','etc/kolynchek-oui.gz'),('Сжатые программы Cudy','usr/lib/cudy-vpn')]:
+                       ('База производителей','etc/kolynchek-oui.gz'),('Сжатые программы Cudy','usr/lib/cudy-vpn'),
+                       ('Xray · SquashFS','usr/lib/beryl-xray/core.sqfs')]:
         n=measure([root/path],seen)
         if n:sizes[label]=n
     engines=measure([root/'usr/bin/xray',root/'usr/sbin/dnscrypt-proxy'],seen)
@@ -6491,7 +6498,7 @@ import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp,
 from pathlib import Path
 
 from beryl_build import LIGHT
-VERSION='3.2.4-r1'
+VERSION='3.2.5-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -25227,7 +25234,7 @@ fi
 panel="$W/root/usr/libexec/beryl.html"
 sed "s/@BERYL_MODEL@/$model/g" "$panel" >"$panel.tmp"
 mv "$panel.tmp" "$panel"
-python3 -B "$W/apk-builder.py" "$W" "$pm" "$compact"
+python3 -B "$W/apk-builder.py" "$W" "$pm" "$compact" "$python_deps"
 if [ "$pm" = apk ]; then apk --allow-untrusted verify "$W"/*.apk
 else
  for pkg in "$W"/*.ipk; do tar -tzf "$pkg" | grep -q 'control.tar.gz' || die 'Ошибка сборки IPK'; done
@@ -25250,7 +25257,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 3.2.4-r1'
+logstep 'Начало установки 3.2.5-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
