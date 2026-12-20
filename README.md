@@ -1,6 +1,6 @@
 # UltimaVPNandFirewall
 
-**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 3.0.1 для OpenWrt 24 и 25](beryl-ax/README.md)**
+**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 3.1.0 для OpenWrt 24 и 25](beryl-ax/README.md)**
 
 На Cudy TR3000 v1 установщик автоматически выбирает [Cudy Lite](beryl-ax/README.md#cudy-lite).
 
@@ -28,7 +28,7 @@
 
 [Управление через Telegram](beryl-ax/README.md#telegram-270) включается отдельно на одном роутере.
 
-## Полная установка Kolynchek VPN одной командой
+## Установка Kolynchek VPN одной командой · Полная или Light
 
 Подключите роутер к интернету и войдите по SSH как `root`. Beryl AX поддерживает OpenWrt 24.10.x с `opkg` и 25.12.x с `apk`. Для Beryl 7 используйте 25.12.x или 25.12-SNAPSHOT. Для Cudy TR3000 v1 R47 используйте стабильную OpenWrt 25.12.x и [компактный режим](beryl-ax/README.md#cudy). Один скрипт автоматически выбирает формат пакетов.
 
@@ -37,6 +37,8 @@
 ```sh
 (f=$(mktemp /tmp/kolynchek.XXXXXX) || exit 1; trap 'rm -f "$f"' EXIT; wget -qO "$f" https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-openwrt25.sh && sh "$f")
 ```
+
+В терминале нажмите **1** для полной версии или **2** для [Light](beryl-ax/README.md#light). Enter сохранит текущий вариант. На новом роутере по умолчанию устанавливается полная версия.
 
 Команда установит зависимости, VPN и панель LuCI. При первом запуске откройте **LuCI → Network → Kolynchek VPN → Подписки**, вставьте ссылку и нажмите **Сохранить и запустить**. Повторная установка сохраняет настройки и кратковременно прерывает VPN.
 

@@ -4,6 +4,7 @@ set -eu
 umask 077
 die() { echo "$*" >&2; exit 1; }
 mode=install
+edition=
 force=0
 compact=0
 with_ts=0
@@ -12,15 +13,35 @@ for arg in "$@"; do
  case "$arg" in
   --with-nas) with_nas=1 ;;
   --with-tailscale) with_ts=1 ;;
+  --full|--light) [ -z "$edition" ] || die 'Выберите только один вариант.'; edition=$arg ;;
   --force) force=1 ;;
   --check|--verify|--build-only) mode=$arg ;;
   install) : ;;
-  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force] [--with-tailscale] [--with-nas]'; exit 0 ;;
+  -h|--help) echo 'sh install-openwrt25.sh [--check | --verify | --build-only] [--force] [--light|--full] [--with-tailscale] [--with-nas]'; exit 0 ;;
   *) die "Неизвестный параметр $arg" ;;
  esac
 done
 [ "$(id -u)" = 0 ] || die 'Войдите на роутер как root.'
 [ -r /etc/openwrt_release ] || die 'Для установки требуется OpenWrt.'
+build=full
+if [ "$mode" = install ] && [ -z "$edition" ] && [ -t 0 ]; then
+ echo '1. Полная — все возможности Kolynchek VPN'
+ echo '2. Light — VPN, подписки, списки, авторезерв, защита DNS и диагностика'
+ echo 'В Light приостановлены статистика, Telegram, NAS, балансировка и связка роутеров.'
+ printf 'Выберите вариант [1/2, Enter — сохранить текущий]: '
+ read -r choice || exit 1
+ case "$choice" in 1|full) edition=--full ;; 2|light) edition=--light ;; '') : ;; *) die 'Укажите 1 или 2.' ;; esac
+fi
+if [ "$mode" = install ] && [ -z "$edition" ] && [ "${KOLYNUpdater:-0}" != 1 ] && grep -qs '^LIGHT=True$' /usr/libexec/beryl_build.py; then edition=--light; fi
+if [ "$edition" = --light ]; then
+ ltmp=$(mktemp /tmp/kol-light.XXXXXX)
+ trap 'rm -f "$ltmp"' EXIT
+ wget -qO "$ltmp" https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-light.sh || die 'Не удалось скачать Light'
+ [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '057ab9182b10b1a8aefc7c8e7545fd4646a9c00a54edb5ec69e50864f8b0f8d0' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
+ sh "$ltmp" "$@"
+ exit
+fi
+
 board=$(cat /tmp/sysinfo/board_name 2>/dev/null || echo unknown)
 release=$(sed -n "s/^DISTRIB_RELEASE=//p" /etc/openwrt_release | tr -d "\042\047")
 echo "Устройство $board, OpenWrt $release"
@@ -180,7 +201,7 @@ if [ "$mode" != --build-only ]; then
  [ "$mode" != --check ] || exit 0
  deps='python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full kmod-nft-tproxy firewall4 luci-base luci-mod-admin-full luci-theme-bootstrap rpcd-mod-file'
  if [ "$compact" = 1 ]; then deps=$(echo "$deps" | sed 's/xray-core dnscrypt-proxy2/xz/'); fi
- if [ "$compact" != 1 ] || [ "$with_nas" = 1 ] || [ -s /etc/beryl/nas.json ]; then
+ if [ "$build" = full ] && { [ "$compact" != 1 ] || [ "$with_nas" = 1 ] || [ -s /etc/beryl/nas.json ]; }; then
   deps="$deps openssh-client openssh-keygen openssh-sftp-client"
  fi
  if [ "$pm" = opkg ] && [ ! -f /usr/share/zoneinfo/Europe/Moscow ]; then deps="$deps zoneinfo-europe"; fi
@@ -213,7 +234,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='3.0.1-r1'
+version='3.1.0-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +279,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 3.0.1-r1
+pkgver = 3.1.0-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +293,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-3.0.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-3.1.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -319,13 +340,21 @@ BERYL_FILE
 mkdir -p "$W/root/etc/init.d"
 cat > "$W/root/etc/init.d/beryl-guard" <<'BERYL_FILE'
 #!/bin/sh /etc/rc.common
-# Only a forwarding guard. Never wait for WAN or start VPN here.
+# Never wait for WAN or start VPN here.
 START=18
 start() {
  [ -f /etc/beryl/protection.json ] || return 0
  [ "$(jsonfilter -i /etc/beryl/protection.json -e '@.mode' 2>/dev/null)" = strict ] || return 0
  [ "$(jsonfilter -i /etc/beryl/settings -e '@.enabled' 2>/dev/null)" != false ] || return 0
- /usr/libexec/beryl-fw lock || logger -t beryl 'Cannot install early LAN guard'
+ /usr/libexec/beryl-fw lock || { logger -t beryl 'Cannot install early LAN guard'; return 1; }
+ if [ "$(cat /tmp/sysinfo/board_name)" = cudy,tr3000-v1 ]; then
+  # The policy service takes over the same file when the tunnel is ready.
+  mkdir -p /tmp/dnsmasq.d || return 1
+  if [ ! -s /tmp/dnsmasq.d/beryl-doh.conf ]; then
+   printf '%s\n' no-resolv 'server=127.0.0.1#15353' >/tmp/dnsmasq.d/.beryl-early &&
+    mv /tmp/dnsmasq.d/.beryl-early /tmp/dnsmasq.d/beryl-doh.conf || return 1
+  fi
+ fi
 }
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
@@ -368,10 +397,18 @@ set -eu
 case "$1" in
  lock)
   # Atomic recreation keeps the previous table on a failed transaction.
-  nft -f - <<'LOCK'
+  output_guard=''
+  if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = cudy,tr3000-v1 ]; then
+   output_guard='chain router_dns {
+    type filter hook output priority -10; policy accept;
+    oifname != "lo" meta l4proto { tcp, udp } th dport { 53, 853 } counter drop
+   }'
+  fi
+  nft -f - <<LOCK
 add table inet beryl_lock
 delete table inet beryl_lock
 table inet beryl_lock {
+ $output_guard
  chain localdns {
   type filter hook input priority -10; policy accept;
   iifname "br-lan" meta l4proto { tcp, udp } th dport 53 counter drop
@@ -404,14 +441,31 @@ DNS
   if nft list table inet beryl_lock >/dev/null 2>&1; then nft delete table inet beryl_lock; fi
   exit ;;
 esac
+# Only fall through for connected, private LAN prefixes. Never the WAN.
+lan_return() {
+ [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = cudy,tr3000-v1 ] || return 0
+ ip -4 route show dev br-lan scope link proto kernel | awk '
+ $1 ~ /^(192[.]168[.]|10[.]|172[.](1[6-9]|2[0-9]|3[01])[.])/ && $1 ~ /\/[0-9]+$/ {
+  split($1,p,"/"); minbits=($1 ~ /^10[.]/ ? 8 : ($1 ~ /^172[.]/ ? 12 : 16))
+  if (p[2]+0>=minbits && p[2]+0<=32) print $1
+ }' | while read -r net; do
+  if [ "$1" = start ]; then
+   ip -4 route add throw "$net" table 12345 proto 99 2>/dev/null || ip -4 route show table 12345 | awk -v net="$net" '$1=="throw" && $2==net {found=1} END{exit !found}'
+  else
+   ip -4 route del throw "$net" table 12345 proto 99 2>/dev/null || :
+  fi
+ done
+}
 clean() {
  nft list table inet beryl_vpn >/dev/null 2>&1 || return 0
  nft delete table inet beryl_vpn 2>/dev/null || :
+ lan_return stop
  ip -4 rule del pref 700 fwmark 0x4000000/0x4000000 lookup 12345 2>/dev/null || :
  ip -4 route del local default dev lo table 12345 2>/dev/null || :
 }
 if [ "$1" = stop ]; then clean; exit; fi
 clean
+lan_return start
 ip -4 route add local default dev lo table 12345
 ip -4 rule add pref 700 fwmark 0x4000000/0x4000000 lookup 12345
 nft -f - <<'NFT'
@@ -443,6 +497,7 @@ NFT
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl-panel.py" <<'BERYL_FILE'
+from beryl_build import LIGHT
 import hashlib
 from beryl_countries import options,resolve
 import os,ssl,json,hmac,time,subprocess,signal,base64,threading
@@ -722,7 +777,7 @@ class Panel(HTTPServer):
             if time.monotonic()<until and cfg.get('enabled'):
                 (D/'retries').unlink(missing_ok=True)
                 apply()
-        beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)),remote_pick,lambda patch:commit(dict(cfg,**patch)))
+        if not LIGHT:beryl_fleet.tick(lambda profiles:commit(dict(cfg,profiles=profiles)),remote_pick,lambda patch:commit(dict(cfg,**patch)))
         # Run the existing locked catalogue worker even when LuCI is closed.
         if time.monotonic()>=self.next_catalog:
             self.next_catalog=time.monotonic()+60
@@ -902,9 +957,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: return self.send_error(400)
         apply(pick=pick)
         self.respond(b'{}')
-import beryl_metrics
+if not LIGHT:import beryl_metrics
 def stop(*args):
-    try:beryl_metrics.save('monitor28',beryl_metrics.load('monitor28'),True)
+    try:
+        if not LIGHT:beryl_metrics.save('monitor28',beryl_metrics.load('monitor28'),True)
     except Exception:pass
     cfg['enabled']=False
     apply(shutdown=True)
@@ -927,10 +983,11 @@ try:
     import beryl_ts
     threading.Thread(target=beryl_ts.watchdog,daemon=True).start()
 except ImportError: pass
-threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
-import beryl_history211,beryl_schedule,beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
-for work in (beryl_history211.worker,beryl_schedule.worker,beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
-    threading.Thread(target=work,daemon=True).start()
+if not LIGHT:
+    threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
+    import beryl_history211,beryl_schedule,beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
+    for work in (beryl_history211.worker,beryl_schedule.worker,beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
+        threading.Thread(target=work,daemon=True).start()
 # The local read-only endpoint avoids cold imports and LAN TLS on every LuCI poll.
 import beryl_snapshot
 threading.Thread(target=beryl_snapshot.serve,args=(lambda:panel_state(cfg,worker),),daemon=True).start()
@@ -998,6 +1055,7 @@ BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl.py" <<'BERYL_FILE'
 from beryl_countries import options,resolve
+from beryl_build import LIGHT
 import io, socket, beryl_stream
 import base64, ipaddress, json, os, re, subprocess, sys, tempfile, uuid
 from pathlib import Path
@@ -1119,12 +1177,12 @@ def whitelist():
             if n.version!=4 or not n.is_global or n.is_multicast or n.prefixlen<16: raise ValueError('Invalid network')
             # A single packed integer per range, sorted in place.
             nets.append((int(n.network_address)<<32)|int(n.broadcast_address))
-    ips=collapse(nets)
-    count=sum(1 << (32-int(s.rsplit('/',1)[1])) for s in ips)
+    ips=collapse(nets,bare=True)
+    count=sum(1 << (32-int(s.rsplit('/',1)[1])) if '/' in s else 1 for s in ips)
     if not (500<=len(domains)<=5000 and 70000<=len(ips)<=250000 and 150000<=count<=750000): raise ValueError('Whitelist bounds')
     return {'domains':domains,'ip':ips,'addresses':count}
 
-def collapse(nets):
+def collapse(nets,bare=False):
     nets.sort(reverse=True)
     ips=[]
     while nets:
@@ -1135,7 +1193,8 @@ def collapse(nets):
         while a<=b:
             bits=min((a & -a).bit_length()-1 if a else 32,(b-a+1).bit_length()-1)
             if bits>16:raise ValueError()
-            ips.append(socket.inet_ntoa(a.to_bytes(4,'big'))+'/'+str(32-bits))
+            addr=socket.inet_ntoa(a.to_bytes(4,'big'))
+            ips.append(addr if bare and not bits else addr+'/'+str(32-bits))
             a+=1<<bits
     return ips
 
@@ -1191,13 +1250,20 @@ def prepare(cfg,personal=None,choices=None):
     rules[:]=[r for r in rules if r.get('inboundTag')!=['health']]
     rules.insert(0,{'type':'field','inboundTag':['health'],'outboundTag':'health-out'})
     rules[:]=[r for r in rules if not (r.get('outboundTag','').startswith('pin-auto-') or (r.get('domain') and r.get('outboundTag')=='proxy' and not r.get('inboundTag')))]
+    # Xray treats bare IPv4 literals as /32. Keep all wider masks.
+    for rule in rules:
+        if rule.get('outboundTag')=='direct':
+            addresses=rule.get('ip',[])
+            for i,addr in enumerate(addresses):
+                if addr.endswith('/32') and ':' not in addr:
+                    addresses[i]=addr[:-3]
     sites.merge(rules,sites.load() if personal is None else personal)
     devices.prepare(cfg,devices.config() if choices is None else choices)
     group_signature=features.signature()
     items=features.groups()
     missing=features.prepare(cfg,items)
     import beryl_balance
-    beryl_balance.prepare(cfg)
+    if not LIGHT:beryl_balance.prepare(cfg)
     if D.is_dir():save('group-next',dict(key=group_signature,missing=missing))
     for rule in rules:
         rule.pop('ruleTag',None)
@@ -1291,7 +1357,7 @@ def main():
     usage={}
     stop_stats=threading.Event()
     sampler=threading.Thread(target=devices.collect,args=(lambda:child,stop_stats),daemon=True)
-    sampler.start()
+    if not LIGHT:sampler.start()
     applied_devices=None
     group_key=None
     group_retry=0
@@ -1359,7 +1425,8 @@ def main():
                 if result27:
                     wanted,names,summary=result27
                     due=time.monotonic()+interval if interval else float('inf')
-                try: devices.refresh_clients(usage)
+                try:
+                    if not LIGHT:devices.refresh_clients(usage)
                 except Exception: pass
             if child and time.monotonic()>=retry_sites:
                 try:
@@ -1505,10 +1572,11 @@ def main():
             time.sleep(2)
     finally:
         stop_stats.set()
-        sampler.join(timeout=5)
+        if not LIGHT:sampler.join(timeout=5)
         try:link.sync()
         except Exception:pass
-        try: devices.sync()
+        try:
+            if not LIGHT:devices.sync()
         except Exception: pass
         if child and child.poll() is None:
             child.terminate()
@@ -1882,6 +1950,10 @@ def main():
 if __name__=='__main__':main()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_build.py" <<'BERYL_FILE'
+LIGHT=False
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_catalog.py" <<'BERYL_FILE'
 """Private per-subscription cache in tmpfs. Only labels reach LuCI."""
 import fcntl, hashlib, json, subprocess, sys, time
@@ -2137,6 +2209,7 @@ BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_devices.py" <<'BERYL_FILE'
 """MAC-based interception, routing and usage for Beryl LAN clients."""
+from beryl_build import LIGHT
 import json, os, re, time, subprocess as sp, hashlib, gzip, tempfile, fcntl
 from pathlib import Path
 from datetime import date,timedelta
@@ -2235,8 +2308,12 @@ def identify28(tag,profile,name):
     owners[tag]=[profile,name]
     write(D/'owners28',owners)
 
+def active_keys(choices):
+    if not LIGHT:return slots()
+    return sorted(k for k,v in choices.items() if v!='list' and macpat.fullmatch(k))
+
 def prepare(cfg,choices):
-    keys=slots()
+    keys=active_keys(choices)
     cfg['stats']={}
     cfg['policy']={'system':{k:True for k in ('statsInboundUplink','statsInboundDownlink','statsOutboundUplink','statsOutboundDownlink')}}
     cfg['api']['services']=['RoutingService','StatsService','HandlerService']
@@ -2244,6 +2321,13 @@ def prepare(cfg,choices):
     lan['tag']='other'
     lan['streamSettings']={'sockopt':{'tproxy':'tproxy'}}
     cfg['inbounds'][1:1]=[dict(lan,port=BASE+i,tag='lan'+str(i) if i<LIMIT else 'guest') for i in range(LIMIT+1)]
+    if LIGHT:
+        cfg.pop('stats',None)
+        cfg.pop('policy',None)
+        cfg['api']['services']=['RoutingService','StatsService','HandlerService']
+        cfg['inbounds']=[x for x in cfg['inbounds'] if x.get('tag') in ('health','other')
+                         or x['tag']=='guest' and 'guest' in choices
+                         or x['tag'].startswith('lan') and int(x['tag'][3:])<len(keys)]
     cfg['outbounds']=[o for o in cfg['outbounds'] if not o.get('tag','').startswith('pin-')]
     rules=cfg['routing']['rules']
     rules[:]=[r for r in rules if not r.get('inboundTag') or r['inboundTag']==['health']]
@@ -2293,7 +2377,7 @@ def nft(keys,guest,check=False):
     sp.run(['nft']+(['-c'] if check else [])+['-f','-'],input='\n'.join(commands)+'\n',text=True,check=True,timeout=5)
 
 def install(choices):
-    keys=slots()
+    keys=active_keys(choices)
     nft(keys,'guest' in choices)
     write(D/'clients-state',dict(applied=choices,keys=keys))
 
@@ -4835,6 +4919,8 @@ def mode():
 def locked():
     try:
         table=sp.check_output(['nft','list','table','inet','beryl_lock'],stderr=sp.DEVNULL,timeout=3)
+        board=Path('/tmp/sysinfo/board_name')
+        if board.exists() and board.read_text().strip()=='cudy,tr3000-v1' and b'chain router_dns' not in table:return False
         return all(x in table for x in (b'hook forward',b'hook prerouting',b'chain localdns',b'drop'))
     except (OSError,sp.SubprocessError):return False
 
@@ -5031,7 +5117,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 path=Path('/etc/beryl/sites')
-builtins=['domain:max.ru','domain:oneme.ru','domain:ozon.ru','domain:ozone.ru','domain:wildberries.ru','domain:avito.ru']
+builtins=['domain:max.ru','domain:oneme.ru','domain:ozon.ru','domain:ozone.ru','domain:wildberries.ru','domain:avito.ru','domain:lolomedai.com','domain:vk.com','domain:telemost.yandex.ru']
 
 def normalize(text):
     if not isinstance(text,str) or len(text)>12000: raise ValueError('size')
@@ -5125,12 +5211,17 @@ def serve(snapshot):
                         raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
                         conn.sendall(len(raw).to_bytes(4,'big')+raw)
                     except Exception:continue
+                    finally:
+                        # Do not keep the last LuCI response during idle periods.
+                        data=raw=None
     except OSError:return
 
 def enrich(data,compact=False):
-  import beryl_diag,beryl_probe,beryl_sites,beryl_update
+  import beryl_probe,beryl_sites,beryl_update
   data['update']=beryl_update.status()
-  if not compact and not data['update']['busy']: data['diag']=beryl_diag.state()
+  if not compact and not data['update']['busy']:
+      import beryl_diag
+      data['diag']=beryl_diag.state()
   data['sites']=beryl_sites.load()
   try: applied=beryl_probe.b.read('sites-state')
   except (OSError,ValueError): applied={}
@@ -5141,6 +5232,10 @@ def enrich(data,compact=False):
   beryl_probe.state(data)
   import beryl_ip
   beryl_ip.state(data)
+  if beryl_update.LIGHT:
+   import beryl_safety
+   data['plus']={'safety':beryl_safety.report()}
+   return
   try:
    import beryl_plus
    data['plus']=beryl_plus.state()
@@ -5220,6 +5315,7 @@ def footprint(root=Path('/')):
     code=[root/p for p in ('usr/libexec/rpcd/beryl','usr/libexec/kolynchek-release.pub',
         'usr/share/luci/menu.d/beryl.json','usr/share/rpcd/acl.d/beryl.json',
         'www/luci-static/resources/view/beryl.js','www/luci-static/resources/kolqr.js',
+        'usr/share/luci/menu.d/cudy-travel.json','www/luci-static/resources/view/cudy-travel-v3.js',
         'etc/init.d/cudy-vpn-bin')]
     for d,pattern in [('etc/init.d','beryl*'),('usr/libexec','beryl*'),('usr/libexec/__pycache__','beryl*.pyc')]:
         code.extend((root/d).glob(pattern))
@@ -5297,7 +5393,7 @@ def worker():
 def action(op,x):
     import beryl_update as u
     if op=='channel':
-        if x not in ('stable','beta'):raise ValueError()
+        if x not in ('stable','beta','light'):raise ValueError()
         lock=u.lock()
         if not lock:raise RuntimeError()
         with lock:
@@ -6026,7 +6122,8 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='3.0.1-r1'
+from beryl_build import LIGHT
+VERSION='3.1.0-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -6035,7 +6132,7 @@ CONF=Path('/etc/beryl')
 os.umask(0o077)
 
 def write(path,data):
-    if path in (ROOT/'current',ROOT/'previous') and Path('/usr/lib/cudy-vpn').is_dir():
+    if path in (ROOT/'current',ROOT/'previous'):
         data=gzip.compress(data,compresslevel=5,mtime=0)
     temp=path.with_suffix('.new')
     temp.write_bytes(data)
@@ -6057,7 +6154,19 @@ def run(*cmd,timeout=25):
     return sp.run(cmd,check=True,capture_output=True,timeout=timeout).stdout
 
 def channel():
-    return 'beta' if read(CONF/'channel')=='beta' else 'stable'
+    value=read(CONF/'channel')
+    return value if value in ('stable','beta','light') else ('light' if LIGHT else 'stable')
+
+def available(latest):
+    if not latest:return False
+    target,current=version(latest),version(VERSION)
+    if (channel()=='light')!=LIGHT:
+        return target[:3]>=current[:3]
+    return target>current
+
+def feed():
+    name=channel()
+    return FEED if name=='stable' else FEED.replace('release.json','release-'+name+'.json')
 
 def verify(data):
     v=data['version']
@@ -6112,7 +6221,7 @@ def status():
     latest=display_version(RAM/'release')
     previous=display_version(ROOT/'previous')
     return dict(version=VERSION,busy=busy,latest=latest,previous=previous,
-                newer=bool(latest and version(latest)>version(VERSION)),
+                newer=available(latest),light=LIGHT,channel=channel(),
                 message=info.get('message',''))
 
 def note(text):
@@ -6141,7 +6250,7 @@ def record(event):
 def install(script,v,enabled):
     record('start '+v)
     write(RAM/'install.sh',script)
-    try:run('sh',RAM/'install.sh',timeout=300)
+    try:run('env','KOLYNUpdater=1','sh',RAM/'install.sh',timeout=300)
     finally:(RAM/'install.sh').unlink(missing_ok=True)
     for _ in range(45):
         try:
@@ -6158,23 +6267,23 @@ def main(action):
         import beryl_plus
         with beryl_plus.guard('work.lock'):
             main('check')
-            if version(read(RAM/'release')['version'])>version(VERSION):main('install')
+            if available(read(RAM/'release')['version']):main('install')
         return
     if action=='check':
         # The updater lock excludes any active install. Remove legacy scratch copies.
         for name in ('check.sh','install.sh'):(RAM/name).unlink(missing_ok=True)
-        raw=run('curl','-q','-fsS','--max-time','35','--max-filesize','2000000',FEED if channel()=='stable' else FEED.replace('release.json','release-beta.json'),timeout=40)
+        raw=run('curl','-q','-fsS','--max-time','35','--max-filesize','2000000',feed(),timeout=40)
         data=json.loads(raw)
         verify(data)
         write(RAM/'release',raw)
-        if version(data['version'])>version(VERSION):
+        if available(data['version']):
             from beryl_devices import write as save30
             save30(CONF/'tg-version',data['version'])
         note('Обновление доступно' if version(data['version'])>version(VERSION) else 'Установлена актуальная версия')
         return
     target=read(RAM/'release' if action=='install' else ROOT/'previous')
     script=verify(target) if action=='install' else local(target)
-    if action=='install' and version(target['version'])<=version(VERSION): raise ValueError()
+    if action=='install' and not available(target['version']): raise ValueError()
     from beryl_storage import platform
     if not platform()['compatible']:
         note('Несовместимая плата или прошивка. Установка остановлена.')
@@ -6219,6 +6328,10 @@ def main(action):
         (ROOT/'legacy').replace(ROOT/'previous')
     else:write(ROOT/'previous',json.dumps(current).encode())
 
+    if action=='rollback':
+        from beryl_devices import write as save_channel
+        save_channel(CONF/'channel','light' if b'\nLIGHT=True\n' in script else 'stable')
+        (RAM/'release').unlink(missing_ok=True)
     record('success '+target['version'])
     note('Установлена '+target['version']+'. Обновите страницу LuCI.')
 
@@ -6677,7 +6790,7 @@ def ozon():
     code,msg=https('https://www.ozon.ru/')
     return 200<=code<400,msg
 
-import ipaddress, shutil, concurrent.futures as cf
+import ipaddress, shutil
 from urllib.parse import urlsplit
 import beryl_health as health
 
@@ -7000,6 +7113,7 @@ def main(mode,host,run=""):
         data['rows'][n]=result
         b.save('diag',data)
     try:
+        import concurrent.futures as cf
         with cf.ThreadPoolExecutor(3) as pool:
             futures={pool.submit(safe,f):n for g,n,f in jobs if n not in ('Загрузка','Отдача')}
             for fut in cf.as_completed(futures): record(futures[fut],fut.result())
@@ -7066,7 +7180,7 @@ BERYL_FILE
 mkdir -p "$W/luci/usr/libexec"
 cat > "$W/luci/usr/libexec/beryl_probe.py" <<'BERYL_FILE'
 """One subscription check, independent of the routing service."""
-import fcntl, hashlib, json, os, re, socket, statistics, subprocess as sp, sys, time
+import fcntl, hashlib, json, os, re, socket, subprocess as sp, sys, time
 from pathlib import Path
 import beryl as b
 
@@ -7110,6 +7224,7 @@ def start(name):
                  start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
 def latency(proxy):
+    import statistics
     tcp=proxy['protocol']=='vless'
     e=proxy['settings']['vnext'][0] if tcp else proxy['settings']
     addr=socket.gethostbyname(e['address'])
@@ -7547,9 +7662,14 @@ try:
  sys.dont_write_bytecode=True
  if sys.argv[2]=='apply':
   args=json.load(sys.stdin)
+  from beryl_build import LIGHT
+  if LIGHT and (args.get('action') in ('usage','devices','devices_save') or args.get('action','').startswith(('plus_','tg_'))):
+   print('{"error":"light"}')
+   sys.exit()
   if args.get('action')=='storage':
    import beryl_storage
    obj=json.loads(args['sites'])
+   if LIGHT and obj.get('op') not in ('status','channel'):raise ValueError()
    print(json.dumps(beryl_storage.action(obj['op'],obj.get('data'))))
    sys.exit()
   if args.get('action') in ('tg_lookup','tg_status','tg_save','tg_test','tg_off','tg_forget'):
@@ -7629,6 +7749,10 @@ BERYL_FILE
 mkdir -p "$W/luci/usr/share/luci/menu.d"
 cat > "$W/luci/usr/share/luci/menu.d/beryl.json" <<'BERYL_FILE'
 {"admin/network/beryl":{"title":"Kolynchek VPN","order":65,"action":{"type":"view","path":"beryl"},"depends":{"acl":["luci-app-beryl"]}}}
+BERYL_FILE
+mkdir -p "$W/luci/usr/share/luci/menu.d"
+cat > "$W/luci/usr/share/luci/menu.d/cudy-travel.json" <<'BERYL_FILE'
+{"admin/network/cudy-travel":{"title":"Сменить Wi-Fi","order":14,"action":{"type":"view","path":"cudy-travel-v3"},"depends":{"acl":["luci-mod-network-config"],"uci":{"wireless":{"@wifi-device":true}}}}}
 BERYL_FILE
 mkdir -p "$W/luci/usr/share/rpcd/acl.d"
 cat > "$W/luci/usr/share/rpcd/acl.d/beryl.json" <<'BERYL_FILE'
@@ -18176,6 +18300,12 @@ return view.extend({
   const versions=E('p'),updateInfo=E('div',{'aria-live':'polite'});
   function upgradeButton(label,action){
    return E('button',{type:'button',class:'btn cbi-button',click:async function(){
+    if(action!=='rollback'&&init31&&last.update?.channel!==channel31.value){
+     await storage31('channel');
+     if((await state()).update?.channel!==channel31.value)return;
+     await apply('','upgrade_check','','','');
+     updateInfo.textContent='Проверяем выбранный канал…';return
+    }
     if(action!=='check'&&!confirm(label+'? VPN кратковременно прервётся.'))return;
     updateInfo.textContent='Подождите…';
     try{
@@ -18190,6 +18320,7 @@ return view.extend({
   const rollback=upgradeButton('Откатить версию','rollback');
   function showUpdate(u){
    if(!u)return;
+   if(u.light){versions.textContent='Установлена Light. Обновите страницу LuCI.';return}
    versions.textContent='Установлена '+u.version+(u.latest?' · GitHub '+u.latest:'')+(u.previous?' · Резерв '+u.previous:'');
    updateInfo.textContent=u.message||'Проверка по кнопке. Перед установкой роутер сохранит настройки и проверит подпись.';
    upgrade.style.display=u.newer?'':'none';
@@ -19022,7 +19153,7 @@ return view.extend({
    E('div',{style:group},[['save','Сохранить Telegram'],['test','Отправить тест'],['status','Обновить статус'],['off','Отключить отправку'],['forget','Удалить токен']].map(([key,title])=>btn14(title,()=>tgCall30(key)))),
    E('small',{},'Для теста включите отправку и сохраните параметры. При работающем VPN бот использует туннель. Изменение настроек очищает очередь. Токен хранится на роутере и не входит в экспорт.'));
   const out31=E('div'),note31=E('p',{'aria-live':'polite'}),key31=E('textarea',{readonly:true,rows:3,style:'width:100%'}),last31=E('p');
-  const channel31=pick29('Канал обновлений',[['stable','Stable'],['beta','Beta']]);
+  const channel31=pick29('Канал обновлений',[['stable','Stable'],['beta','Beta'],['light','Light']]);
   const clean31=pick29('Очистка данных',[['logs','Журнал и история диагностики'],['transfer','Временная копия экспорта или импорта'],['history','История переключений и восстановления Tailscale']]);
   const fields31={host:'Адрес NAS',port:'Порт SFTP',user:'Пользователь NAS',folder:'Каталог на NAS',key:'Публичный ключ сервера NAS',password:'Пароль шифрования копии',hour:'Час ежедневной копии'};
   const nas31={};
@@ -19089,7 +19220,7 @@ return view.extend({
   const action31=(text,op)=>btn14(text,()=>storage31(op));
   const box31=E('div',{style:box23},[E('h3',{},'Хранилище и совместимость'),out31,note31,
    E('div',{style:group},[channel31,action31('Сохранить канал','channel'),action31('Обновить показатели','status')]),
-   E('small',{},'Beta содержит предварительные выпуски. Автообновление использует выбранный канал.'),
+   E('small',{},'Light отключает статистику, Telegram, NAS, балансировку и связку роутеров. Настройки сохраняются. Сохраните канал, проверьте обновления и нажмите «Обновить». Для возврата выберите Stable. Автообновление тоже использует выбранный канал.'),
    E('div',{style:group},[clean31,action31('Очистить выбранное','clean')])]);
   const server31=E('details',{style:box23},[E('summary',{},'Зашифрованные копии на NAS · SFTP'),last31,
    E('p',{},'Создайте ключ роутера и добавьте его публичную часть в authorized_keys отдельной учётной записи NAS. Получите публичный ключ хоста Ed25519 у администратора NAS.'),
@@ -19916,6 +20047,190 @@ return view.extend({
  }
 });
 BERYL_FILE
+mkdir -p "$W/luci/www/luci-static/resources/view"
+cat > "$W/luci/www/luci-static/resources/view/cudy-travel-v3.js" <<'BERYL_FILE'
+'use strict';
+'require view';
+'require rpc';
+'require uci';
+
+
+const call = (object,method,params=[]) => rpc.declare({object,method,params,reject:true,nobatch:true});
+const scan = call('iwinfo','scan',['device']);
+const netDump = call('network.interface','dump');
+const info = call('iwinfo','info',['device']);
+const pending = call('uci','changes');
+
+const revertWireless=call('uci','revert',['config']);
+const rollback = call('uci','rollback');
+// rpcd restores the session delta as well as /etc/config on rollback.
+async function clearAttempt(owned) {
+ for(let n=0;n<6;n++){
+  try {
+   const state=(await pending()).changes;
+   if(!state)throw new Error('changes');
+   const delta=state.wireless||[];
+   if(!delta.length)return true;
+   if(!delta.every(row=>owned.some(item=>JSON.stringify(row)===JSON.stringify(item))))return false;
+   if(Object.keys(state).some(k=>k!=='wireless'))return false;
+   await revertWireless('wireless');
+   const after=(await pending()).changes;
+   if(after && !after.wireless?.length)return true;
+  }catch(_){}
+  await delay(1200);
+ }
+ return false;
+}
+const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
+function security(e) {
+ if (!e) return null;
+ if (e.enabled===false) return 'none';
+ const a=e.authentication||[];
+ if (a.includes('sae')) return 'sae';
+ if (a.includes('psk') && (e.wpa||[]).includes(2)) return 'psk2';
+ return null;
+}
+function stations(w){
+ return Object.keys(w).filter(k=>w[k]['.type']==='wifi-iface' && w[k].mode==='sta' &&
+   [w[k].network].flat().join(' ').split(/\s+/).includes('wwan'));
+}
+async function live(){
+ const all=(await netDump()).interface;
+ const s=all.find(x=>x.interface==='wwan');
+ const lan=all.find(x=>x.interface==='lan');
+ if (!s?.up || !s.l3_device || !s['ipv4-address']?.length) return null;
+ const i=await info(s.l3_device);
+ const addr=s['ipv4-address'][0], locals=lan?.['ipv4-address']||[];
+ const ipNum=x=>x.split('.').reduce((n,b)=>(n<<8)|Number(b),0);
+ const separate=locals.length>0&&locals.every(l=>{
+  const bits=Math.min(l.mask,addr.mask);
+  return bits>0&&bits<=32&&((ipNum(l.address)^ipNum(addr.address))>>>(32-bits))!==0;
+ });
+ return {ssid:i.ssid, ip:addr.address,channel:i.channel,separate};
+}
+return view.extend({
+ handleSave:null,handleSaveApply:null,handleReset:null,
+ load(){return Promise.all([uci.callLoad('wireless'),live().catch(()=>null)])},
+ render([w,now]){
+  const ids=stations(w);
+  if(ids.length!==1) return E('p',{},'Нужно одно подключение Client с сетью wwan. Настройте его в Network → Wireless.');
+  const id=ids[0],sta=w[id];
+  const radios=Object.keys(w).filter(k=>w[k]['.type']==='wifi-device' && ['2g','5g'].includes(w[k].band) && w[k].disabled!=='1');
+  const label={psk2:'WPA2',sae:'WPA3',none:'без пароля'};
+  const btn=(title,fn)=>E('button',{class:'btn cbi-button cbi-button-action',type:'button',click:fn},title);
+  const msg=E('p',{'role':'status','aria-live':'polite',style:'font-weight:600;white-space:normal'});
+  const list=E('select',{style:'width:100%;max-width:100%','aria-label':'Новая сеть'});
+  const key=E('input',{type:'password',placeholder:'Пароль новой сети',autocomplete:'new-password',style:'width:100%;box-sizing:border-box','aria-label':'Пароль новой сети'});
+  const form=E('div',{},[]);
+  const refresh=btn('Найти сети рядом',search), connect=btn('Подключить',join);
+  const summary=E('p',{},'');
+  summary.textContent=now?'Подключено к '+now.ssid+' · '+now.ip:'Нет адреса от сети '+(sta.ssid||'wwan');
+  let rows=[],busy=false;
+  function lock(value){busy=value;for(const c of [refresh,list,key,connect])c.disabled=value}
+  function choose(){key.value='';key.hidden=rows[list.selectedIndex]?.enc==='none';key.style.display=key.hidden?'none':''}
+  list.addEventListener('change',choose);
+  async function search(){
+   if(busy)return;
+   lock(true);form.hidden=true;msg.textContent='Поиск на 2,4 и 5 ГГц…';rows=[];
+   const seen=new Set();
+   try{
+    for(const device of radios){
+     const result=await scan(device).catch(()=>({results:[]}));
+     for(const net of (result.results||[]).sort((a,b)=>b.signal-a.signal)){
+      const enc=security(net.encryption),tag=JSON.stringify([device,net.ssid,enc]);
+      if(!net.ssid||!enc||seen.has(tag)||!Number.isInteger(net.channel)||net.channel<1||net.mode!=='Master')continue;
+      seen.add(tag);rows.push({device,ssid:net.ssid,enc,channel:net.channel,signal:net.signal});
+     }
+    }
+    rows.sort((a,b)=>b.signal-a.signal);
+    list.replaceChildren();
+    for(const r of rows)list.add(new Option(r.ssid+' · '+(w[r.device].band==='5g'?'5':'2,4')+' ГГц · '+label[r.enc]+' · '+r.signal+' dBm',String(list.length)));
+    form.hidden=!rows.length;choose();
+    msg.textContent=rows.length?'Выберите сеть, от которой Cudy получит интернет.':'Нет совместимых сетей. Повторите поиск ближе к роутеру.';
+   }finally{lock(false)}
+  }
+  async function join(){
+   const r=rows[list.selectedIndex];
+   if(!r||busy)return;
+   const pass=key.value;
+   if(r.enc!=='none' && (new TextEncoder().encode(pass).length>63||pass.length<8)){
+    msg.textContent='Проверьте пароль. Поддерживаются пароли от 8 до 63 байт.';return;
+   }
+   if(!window.confirm('Подключить Cudy к «'+r.ssid+'»? '+(r.enc==='none'?'Открытая сеть без шифрования. ':'')+'Связь может прерваться. Оставайтесь на этой странице.'))return;
+   lock(true);let staged=false,confirmed=false,owned=[],deadline=0;
+   try{
+    const dirty=await pending();
+    if(!dirty.changes||Object.keys(dirty.changes).length){msg.textContent='Есть другие изменения LuCI. Сначала примените или отмените их.';return}
+    const fresh=await uci.callLoad('wireless');
+    if(stations(fresh).length!==1||!fresh[id]||['device','mode','key','ssid','encryption'].some(k=>fresh[id][k]!==sta[k])||!fresh[r.device]){
+     msg.textContent='Настройки изменились. Обновите страницу.';return;
+    }
+    msg.textContent='Подключение… При потере связи вернитесь к Cudy. Откат через 90 секунд без подтверждения.';
+    const vals={device:r.device,ssid:r.ssid,encryption:r.enc,disabled:'0'};
+    if(r.enc!=='none')vals.key=pass;
+    const del=['bssid','freq_list','scan_freq','ieee80211w','sae_pwe','key1','key2','key3','key4'];
+    if(r.enc==='none')del.push('key');
+    const obsolete=del.filter(k=>Object.hasOwn(sta,k));
+    owned=Object.entries(vals).map(([k,v])=>['set',id,k,v]);
+    for(const k of obsolete)owned.push(['remove',id,k]);
+    owned.push(['set',r.device,'channel',String(r.channel)]);
+    staged=true;
+    await uci.callSet('wireless',id,vals);
+    if(obsolete.length)await uci.callDelete('wireless',id,obsolete);
+    await uci.callSet('wireless',r.device,{channel:String(r.channel)});
+    key.value='';
+    const changes=(await pending()).changes;
+    if(!changes || Object.keys(changes).some(k=>k!=='wireless') ||
+      !(changes.wireless||[]).every(row=>owned.some(v=>JSON.stringify(v)===JSON.stringify(row)))) throw new Error('conflict');
+    owned=changes.wireless||[];
+    deadline=Date.now()+93000;
+    const rc=await uci.callApply(90,true);if(rc!==0)throw new Error('apply');
+    const end=Date.now()+65000;
+    await delay(8000);
+    while(Date.now()<end){
+     const active=await live().catch(()=>null);
+     if(active && active.ssid===r.ssid && Number(active.channel)===r.channel &&
+       active.separate){
+      if(await uci.callConfirm()!==0)throw new Error('confirm');confirmed=true;
+      summary.textContent='Подключено к '+active.ssid+' · '+active.ip;
+      msg.textContent='Адрес получен. Проверьте интернет и VPN в Kolynchek VPN. Для следующей смены обновите страницу.';
+      form.hidden=true;
+      refresh.replaceWith(btn('Обновить страницу',()=>location.reload()));return;
+     }
+     await delay(2500);
+    }
+    throw new Error('timeout');
+   }catch(e){
+    key.value='';
+    if(!staged || confirmed){msg.textContent='Не удалось проверить настройки. Обновите страницу.';return}
+    msg.textContent='Восстанавливаю прежний профиль Wi-Fi…';
+    if(deadline && !confirmed){
+     const done=await rollback().then(code=>code===0).catch(()=>false);
+     if(!done && Date.now()<deadline)await delay(deadline-Date.now());
+    }
+    const clean=await clearAttempt(owned);
+    msg.textContent=clean?'Подключение не подтверждено. Черновика Wi-Fi нет. Проверьте прежнюю сеть и пароль.':
+      'Проверьте изменения LuCI. Не применяйте неподтверждённый профиль. Посторонние изменения не удалены.';
+    try{
+     const active=await live();
+     summary.textContent=active?'Подключено к '+active.ssid+' · '+active.ip:'Проверяем прежнюю сеть. Обновите страницу через несколько секунд.';
+    }catch(_){summary.textContent='Обновите страницу для проверки связи.'}
+   }finally{lock(false)}
+  }
+  form.append(list,E('p',{},[key]),connect);form.hidden=true;
+  return E('div',{style:'max-width:620px;margin:auto'},[
+   E('h2',{},'Сменить Wi-Fi'),summary,
+   E('p',{},'Меняется только источник интернета. Имена и пароли сетей Cudy, VPN и Kill Switch сохраняются.'),
+   E('p',{},'Лучше подключиться кабелем LAN. По Wi-Fi оставайтесь в сети Cudy и не закрывайте страницу.'),
+   refresh,msg,form,E('hr'),E('a',{href:L.url('admin/network/beryl')},'Проверить Kolynchek VPN'),
+   E('p',{},'Сети с авторизацией через сайт могут требовать дополнительных действий. Получение адреса не гарантирует доступ в интернет.')
+  ]);
+ }
+});
+BERYL_FILE
+if [ "$compact" != 1 ]; then
+ rm -f "$W/luci/www/luci-static/resources/view/cudy-travel-v3.js" "$W/luci/usr/share/luci/menu.d/cudy-travel.json"
+fi
 if [ "$lan" != br-lan ]; then
  for item in root/usr/libexec/beryl_devices.py root/usr/libexec/beryl-fw root/usr/libexec/beryl.html luci/www/luci-static/resources/view/beryl.js; do
   sed -i "s/br-lan/$lan/g" "$W/$item"
@@ -19947,7 +20262,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 3.0.1-r1'
+logstep 'Начало установки 3.1.0-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
@@ -20065,8 +20380,10 @@ if [ -f "$0" ]; then
 import base64,hashlib,json,sys
 from pathlib import Path
 sys.path.insert(0,'/usr/libexec')
-from beryl_update import VERSION,ROOT,write
+from beryl_update import VERSION,ROOT,write,CONF,LIGHT,read
 payload=Path(sys.argv[1]).read_bytes()
+if LIGHT or read(CONF/'channel')=='light':
+    write(CONF/'channel',json.dumps('light' if LIGHT else 'stable').encode())
 ROOT.mkdir(mode=0o700,exist_ok=True)
 write(ROOT/'current',json.dumps(dict(version=VERSION,installer=base64.b64encode(payload).decode(),sha256=hashlib.sha256(payload).hexdigest())).encode())
 RECORD
