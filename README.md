@@ -1,6 +1,6 @@
 # UltimaVPNandFirewall
 
-**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 3.0.0 для OpenWrt 24 и 25](beryl-ax/README.md)**
+**[Beryl AX, Beryl 7 и Cudy TR3000 v1 — Kolynchek VPN 3.0.1 для OpenWrt 24 и 25](beryl-ax/README.md)**
 
 На Cudy TR3000 v1 установщик автоматически выбирает [Cudy Lite](beryl-ax/README.md#cudy-lite).
 
@@ -9,6 +9,8 @@
 [Tailscale в ОЗУ для Cudy Lite](beryl-ax/README.md#cudy-tailscale-ram) доступен с версии 2.5.3.
 
 [Сравнение VPN-серверов по роутерам и сетям](beryl-ax/README.md#качество-серверов) доступно во вкладке «Роутеры».
+
+[Расход памяти](beryl-ax/README.md#расход-памяти) · флеш и ОЗУ проекта в настройках LuCI.
 
 [Центр управления 3.0](beryl-ax/README.md#центр-управления) · мониторинг, карта, история, обновления, управление и доступ.
 

@@ -213,7 +213,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='3.0.0-r2'
+version='3.0.1-r1'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -258,7 +258,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 3.0.0-r2
+pkgver = 3.0.1-r1
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -272,7 +272,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-3.0.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-3.0.1-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -782,6 +782,26 @@ def apply(reserve=False,pick=False,shutdown=False):
             (P/'last-good.gz').unlink(missing_ok=True)
         for f in D.glob('*.json'): f.unlink()
         (D/'armed').unlink(missing_ok=True)
+def panel_state(cfg,worker):
+    state=dict(cfg,profiles=list(cfg['profiles']),names=[],message='Запуск…' if cfg['enabled'] else 'Выключено')
+    if cfg['enabled'] and (D/'status').exists(): state.update(json.loads((D/'status').read_text()))
+    names=state.pop('names',[])
+    if not names and cfg['current'] and (D/'choices').exists():
+        stored=json.loads((D/'choices').read_text())
+        if stored['key']==hashlib.sha256(cfg['profiles'][cfg['current']].encode()).hexdigest():
+            names=stored['names']
+    if names:
+        state['countries']=list(options(names))
+        state['country']=state.get('country') or resolve(names,cfg['server'])
+    else:
+        state['country']='' if cfg['server'].isdecimal() else cfg['server']
+        state['countries']=[state['country']] if state['country'] else []
+    state.pop('server',None)
+    state.update(auto=cfg.get('auto',True),health=health_status,event=event)
+    if cfg['enabled'] and (not worker or worker.poll()!=None): state['message']='Процесс остановлен. Проверьте настройки'
+    state['ready']=not cfg['enabled'] or bool(worker and worker.poll() is None and (D/'armed').exists() and (D/'active.json').exists() and state.get('ready'))
+    return state
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def respond(self,data,kind='application/json'):
@@ -801,23 +821,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(): return
         if self.path=='/':
             return self.respond(Path('/usr/libexec/beryl.html').read_bytes(),'text/html')
-        state=dict(cfg,profiles=list(cfg['profiles']),names=[],message='Запуск…' if cfg['enabled'] else 'Выключено')
-        if cfg['enabled'] and (D/'status').exists(): state.update(json.loads((D/'status').read_text()))
-        names=state.pop('names',[])
-        if not names and cfg['current'] and (D/'choices').exists():
-            stored=json.loads((D/'choices').read_text())
-            if stored['key']==hashlib.sha256(cfg['profiles'][cfg['current']].encode()).hexdigest():
-                names=stored['names']
-        if names:
-            state['countries']=list(options(names))
-            state['country']=state.get('country') or resolve(names,cfg['server'])
-        else:
-            state['country']='' if cfg['server'].isdecimal() else cfg['server']
-            state['countries']=[state['country']] if state['country'] else []
-        state.pop('server',None)
-        state.update(auto=cfg.get('auto',True),health=health_status,event=event)
-        if cfg['enabled'] and (not worker or worker.poll()!=None): state['message']='Процесс остановлен. Проверьте настройки'
-        state['ready']=not cfg['enabled'] or bool(worker and worker.poll() is None and (D/'armed').exists() and (D/'active.json').exists() and state.get('ready'))
+        state=panel_state(cfg,worker)
         self.respond(json.dumps(state).encode())
     def do_POST(self):
         global cfg
@@ -927,6 +931,9 @@ threading.Thread(target=beryl_metrics.monitor,daemon=True).start()
 import beryl_history211,beryl_schedule,beryl_sync,beryl_fleet,beryl_telegram,beryl_vendor,beryl_storage,beryl_balance
 for work in (beryl_history211.worker,beryl_schedule.worker,beryl_sync.worker,beryl_fleet.worker,beryl_telegram.worker,beryl_telegram.commands,beryl_vendor.worker,beryl_storage.worker,beryl_balance.worker):
     threading.Thread(target=work,daemon=True).start()
+# The local read-only endpoint avoids cold imports and LAN TLS on every LuCI poll.
+import beryl_snapshot
+threading.Thread(target=beryl_snapshot.serve,args=(lambda:panel_state(cfg,worker),),daemon=True).start()
 server.serve_forever()
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
@@ -991,6 +998,7 @@ BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl.py" <<'BERYL_FILE'
 from beryl_countries import options,resolve
+import io, socket, beryl_stream
 import base64, ipaddress, json, os, re, subprocess, sys, tempfile, uuid
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote_plus
@@ -998,9 +1006,17 @@ D=Path('/tmp/beryl-vpn')
 os.umask(0o077)
 def save(name,obj):
     fd,p=tempfile.mkstemp(dir=D)
-    with os.fdopen(fd,'w') as f:
-        json.dump(obj,f); f.flush(); os.fsync(f.fileno())
-    os.replace(p,D/name)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            if name in ('next.json','active.json','routing.json'):
+                for block in beryl_stream.chunks(obj,True):f.write(block)
+            else:f.write(json.dumps(obj).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(p,D/name)
+    finally:
+        try:os.unlink(p)
+        except FileNotFoundError:pass
     if name=='active.json':dns_metadata(obj)
 
 def dns_metadata(cfg):
@@ -1090,7 +1106,10 @@ def parse_subscription(raw):
 def whitelist():
     root='https://raw.githubusercontent.com/'
     def lines(path):
-        return [s.split('#',1)[0].strip() for s in fetch(root+path).decode().splitlines() if s.split('#',1)[0].strip()]
+        with io.TextIOWrapper(io.BytesIO(fetch(root+path)),encoding='utf-8') as stream:
+            for raw in stream:
+                item=raw.partition('#')[0].strip()
+                if item:yield item
     domains=sorted(set(s.lower().encode('idna').decode() for s in lines('hxehex/russia-mobile-internet-whitelist/HEAD/whitelist.txt')))
     if any(not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+',s) for s in domains): raise ValueError('Invalid domain')
     nets=[]
@@ -1112,9 +1131,12 @@ def collapse(nets):
         a,b=divmod(nets.pop(),1<<32)
         while nets and nets[-1]>>32<=b+1:
             b=max(b,nets.pop()&0xffffffff)
-        for n in ipaddress.summarize_address_range(ipaddress.IPv4Address(a),ipaddress.IPv4Address(b)):
-            if n.prefixlen<16:raise ValueError()
-            ips.append(str(n))
+        # Emit the largest aligned block that fits the remaining interval.
+        while a<=b:
+            bits=min((a & -a).bit_length()-1 if a else 32,(b-a+1).bit_length()-1)
+            if bits>16:raise ValueError()
+            ips.append(socket.inet_ntoa(a.to_bytes(4,'big'))+'/'+str(32-bits))
+            a+=1<<bits
     return ips
 
 def config(db,server):
@@ -1138,8 +1160,7 @@ def identity():
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 def persist(names,summary,next_boot):
-    blob=json.dumps([identity(),names,summary,next_boot],sort_keys=True,separators=(',',':')).encode()
-    packed=gzip.compress(blob,compresslevel=1,mtime=0)
+    packed=beryl_stream.pack([identity(),names,summary,next_boot])
     if cache.exists() and cache.read_bytes()==packed:
         return
     tmp=cache.with_suffix('.new')
@@ -1180,7 +1201,7 @@ def prepare(cfg,personal=None,choices=None):
     if D.is_dir():save('group-next',dict(key=group_signature,missing=missing))
     for rule in rules:
         rule.pop('ruleTag',None)
-    revision=hashlib.sha256(json.dumps(cfg['routing'],sort_keys=True).encode()).hexdigest()[:16]
+    revision=beryl_stream.revision(cfg['routing'])
     for i,rule in enumerate(rules):
         rule['ruleTag']=f'beryl-{revision}-{i}'
     return cfg
@@ -1372,7 +1393,7 @@ def main():
                 try:
                     if not child:stage('feed')
                     status(summary+' · обновление подписки' if child else 'Загрузка подписки',names,bool(child and child.poll() is None))
-                    current=read('active.json') if child else None
+                    current=None
                     note=''
                     try:
                         import beryl_health as health
@@ -1402,7 +1423,7 @@ def main():
                         selected=entries[index]
                     except Exception:
                         if not child: raise
-                        selected={'proxy':current['outbounds'][0]}
+                        selected={'proxy':read('active.json')['outbounds'][0]}
                         note=' · '+phase+' — текущий узел сохранён'
                     phase='белый список'
                     if not child:stage('lists')
@@ -1429,9 +1450,10 @@ def main():
                     if child:
                         # Both scheduled and manual refresh preserve the running outbound.
                         phase='применение правил Xray'
+                        (D/'next.json').unlink(missing_ok=True)
+                        current=read('active.json')
                         devices.add_servers(current,cfg,rpc)
                         changed=update_live(current,cfg['routing'])
-                        (D/'next.json').unlink(missing_ok=True)
                         result='правила обновлены' if changed else 'правила без изменений'
                         if current['outbounds'][0]!=cfg['outbounds'][0]:
                             note=' · новые параметры узла при следующем запуске'
@@ -1460,6 +1482,7 @@ def main():
                         try: devices.switched(wanted)
                         except OSError: pass
                     phase='сохранение на следующий запуск'
+                    current=None
                     persist(names,summary,cfg)
                     if not fast: save("lists-ok",time.time())
                     status(summary+' · '+result+note,names,bool(child and child.poll() is None))
@@ -1473,6 +1496,8 @@ def main():
                     status('Ошибка — '+phase+(' · сохранён прежний процесс' if child else ' · VPN не запущен'),names)
                     due=time.monotonic()+60 if interval else float('inf')
                 finally:
+                    try:(D/'next.json').unlink(missing_ok=True)
+                    except OSError:pass
                     if guard:guard.close()
                     cfg=db=current=entries=cached_entries=selected=None
                     import gc
@@ -2132,7 +2157,8 @@ def atomic(p,data):
     f,tmp=tempfile.mkstemp(dir=p.parent)
     try:
         with os.fdopen(f,'wb') as out:
-            out.write(data)
+            if isinstance(data,tuple):out.writelines(data)
+            else:out.write(data)
             if p.parent==P:
                 out.flush()
                 os.fsync(out.fileno())
@@ -2303,6 +2329,8 @@ def sync():
 
 def sample(data,stats,identity,keys,now,today,flows=None):
     days=data.setdefault('days',{})
+    # An NTP correction can make a previously closed day active again.
+    if isinstance(days.get(today),bytes):days[today]=json.loads(days[today])
     day=days.setdefault(today,{})
     if data.get('day')!=today:
         cutoff=(date.fromisoformat(today)-timedelta(days=364)).isoformat()
@@ -2348,6 +2376,39 @@ def refresh_clients(data):
     keys=slots()
     current=read(D/'clients-state',{})
     if current.get('keys')!=keys and 'applied' in current:install(current['applied'])
+def chart_sample():
+    # The first line holds only the live chart in the same atomic JSON file.
+    try:
+        with (D/'traffic').open('rb') as f:
+            line=f.readline(8192)
+        if line.startswith(b'{"at":') and line.endswith(b',\n'):
+            chart=json.loads(line[:-2]+b'}')
+            if 'series' in chart:return chart
+    except FileNotFoundError:
+        # The flash archive only stores days.
+        return {}
+    except (OSError,ValueError):pass
+    old=history()
+    return {k:old[k] for k in ('at','series') if k in old}
+
+def traffic_parts(data):
+    # Only the sampler owns this dictionary. Keep closed days serialized
+    # between ticks, with the original on-disk JSON format for every reader.
+    def encode(obj):
+        return json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode()
+    days=data['days']
+    chart=encode({k:data[k] for k in ('at','series') if k in data})
+    parts=[chart[:-1]+b',\n"days":{' if chart!=b'{}' else b'{"days":{']
+    for key,day in days.items():
+        if len(parts)>1:parts.append(b',')
+        if not isinstance(day,bytes):
+            day=encode(day)
+            if key!=data['day']:days[key]=day
+        parts.extend((encode(key),b':',day))
+    tail=encode({k:v for k,v in data.items() if k not in ('days','at','series')})
+    parts.append(b'},'+tail[1:] if tail!=b'{}' else b'}}')
+    return tuple(parts)
+
 def collect(get_child,stop):
     data=history()
     while not stop.is_set():
@@ -2364,13 +2425,14 @@ def tick(child,data):
     raw=sp.check_output(['xray','api','statsquery','-s',API,'-t','2'],timeout=4,stderr=sp.DEVNULL)
     stats={e['name']:int(e.get('value',0)) for e in json.loads(raw).get('stat',[])}
     flows={}
-    sample(data,stats,str(child.pid)+'-'+Path('/proc/%d/stat'%child.pid).read_text().split()[21],keys,time.monotonic(),date.today().isoformat(),flows)
+    today=date.today().isoformat()
+    sample(data,stats,str(child.pid)+'-'+Path('/proc/%d/stat'%child.pid).read_text().split()[21],keys,time.monotonic(),today,flows)
     try:
         import beryl_metrics
         beryl_metrics.account(flows)
     except Exception:pass
     due=data['at']-data.setdefault('flush',data['at'])>=3600
-    write(D/'traffic',data)
+    atomic(D/'traffic',traffic_parts(data))
     if due:
         sync()
         data['flush']=data['at']
@@ -4329,7 +4391,7 @@ def state():
     mem={l.split(':')[0]:int(l.split()[1]) for l in Path('/proc/meminfo').read_text().splitlines()}
     try:temp=round(int(Path('/sys/class/thermal/thermal_zone0/temp').read_text())/1000,1)
     except (OSError,ValueError):temp=None
-    h=dev.history()
+    h=dev.chart_sample()
     import beryl_features
     import beryl_safety
     import beryl_link
@@ -4821,8 +4883,8 @@ def snapshot():
     active=b.read('active.json')
     if not active['routing']['rules'] or not active['outbounds']:return
     title=old['message'].split(' · ')[:4]
-    blob=json.dumps([signature,old['names'],' · '.join(title),active],sort_keys=True,separators=(',',':')).encode()
-    packed=gzip.compress(blob,compresslevel=1,mtime=0)
+    from beryl_stream import pack
+    packed=pack([signature,old['names'],' · '.join(title),active])
     if key()!=signature or (D/'active.json').stat().st_mtime_ns!=stamp:return
     if not SAFE.exists() or SAFE.read_bytes()!=packed:atomic(SAFE,packed)
     write(D/'verified-stamp',[signature,stamp])
@@ -5017,9 +5079,77 @@ def merge(rules,names):
     raise ValueError('Missing service rule')
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_snapshot.py" <<'BERYL_FILE'
+"""Read-only local state for rpcd. No commands, credentials or state files."""
+import json,socket,struct,os
+PATH='/tmp/beryl-vpn/luci.sock'
+LIMIT=4*1024*1024
+
+def root_peer(conn):
+    pid,uid,gid=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+    return uid==0 and pid>0
+
+def fetch(compact=False):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(4)
+        conn.connect(PATH)
+        if not root_peer(conn):raise PermissionError()
+        conn.sendall(b'L' if compact else b'S')
+        with conn.makefile('rb') as stream:
+            header=stream.read(4)
+            if len(header)!=4:raise EOFError()
+            n=int.from_bytes(header,'big')
+            if not 0<n<=LIMIT:raise ValueError()
+            raw=stream.read(n)
+            if len(raw)!=n:raise EOFError()
+            return raw.decode()
+
+def serve(snapshot):
+    try:
+        with socket.socket(socket.AF_UNIX) as listener:
+            try:os.unlink(PATH)
+            except FileNotFoundError:pass
+            listener.bind(PATH)
+            os.chmod(PATH,0o600)
+            listener.listen(4)
+            while True:
+                conn,_=listener.accept()
+                with conn:
+                    try:
+                        conn.settimeout(1)
+                        if not root_peer(conn):continue
+                        mode=conn.recv(1)
+                        if mode not in (b'S',b'L'):continue
+                        data=snapshot()
+                        enrich(data,mode==b'L')
+                        raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
+                        conn.sendall(len(raw).to_bytes(4,'big')+raw)
+                    except Exception:continue
+    except OSError:return
+
+def enrich(data,compact=False):
+  import beryl_diag,beryl_probe,beryl_sites,beryl_update
+  data['update']=beryl_update.status()
+  if not compact and not data['update']['busy']: data['diag']=beryl_diag.state()
+  data['sites']=beryl_sites.load()
+  try: applied=beryl_probe.b.read('sites-state')
+  except (OSError,ValueError): applied={}
+  data['sites_status']=('off' if not data.get('enabled') else 'error' if applied.get('error')
+                        else 'active' if applied.get('applied')==data['sites'] else 'pending')
+  import beryl_catalog
+  beryl_catalog.state(data)
+  beryl_probe.state(data)
+  import beryl_ip
+  beryl_ip.state(data)
+  try:
+   import beryl_plus
+   data['plus']=beryl_plus.state()
+  except Exception:pass
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_storage.py" <<'BERYL_FILE'
 """Storage diagnostics and pinned SFTP backup."""
-import base64,datetime,json,os,re,shutil,subprocess as sp,sys,tempfile,time,secrets
+import stat,base64,datetime,json,os,re,shutil,subprocess as sp,sys,tempfile,time,secrets
 from pathlib import Path
 from beryl_devices import D,P,read,write
 from beryl_plus import guard
@@ -5069,6 +5199,40 @@ def memory(proc=Path('/proc'),bins=Path('/tmp/cudy-vpn-bin')):
         except OSError:pass
     return dict(total=total,available=available,parts=parts,tmp=tmp,modes=modes,anon=sum(parts.values()))
 
+def measure(paths,seen,allocated=False):
+    # Skip symlinks, duplicate inodes, sockets and files vanishing during a refresh.
+    size=0
+    for p in paths:
+        try:
+            st=p.lstat()
+            key=st.st_dev,st.st_ino
+            if key in seen:continue
+            seen.add(key)
+            if stat.S_ISDIR(st.st_mode):
+                size+=measure(p.iterdir(),seen,allocated)
+            elif stat.S_ISREG(st.st_mode):
+                size+=st.st_blocks*512 if allocated else st.st_size
+        except OSError:continue
+    return size
+
+def footprint(root=Path('/')):
+    seen=set()
+    code=[root/p for p in ('usr/libexec/rpcd/beryl','usr/libexec/kolynchek-release.pub',
+        'usr/share/luci/menu.d/beryl.json','usr/share/rpcd/acl.d/beryl.json',
+        'www/luci-static/resources/view/beryl.js','www/luci-static/resources/kolqr.js',
+        'etc/init.d/cudy-vpn-bin')]
+    for d,pattern in [('etc/init.d','beryl*'),('usr/libexec','beryl*'),('usr/libexec/__pycache__','beryl*.pyc')]:
+        code.extend((root/d).glob(pattern))
+    sizes={'Программы и LuCI':measure(code,seen)}
+    for label,path in [('Настройки и статистика','etc/beryl'),('Обновления и резерв','etc/kolynchek-update'),
+                       ('База производителей','etc/kolynchek-oui.gz'),('Сжатые программы Cudy','usr/lib/cudy-vpn')]:
+        n=measure([root/path],seen)
+        if n:sizes[label]=n
+    engines=measure([root/'usr/bin/xray',root/'usr/sbin/dnscrypt-proxy'],seen)
+    if engines:sizes['Xray и DNSCrypt']=engines
+    tmp=measure([root/'tmp'/name for name in ('beryl-vpn','kolynchek-update','cudy-vpn-bin')],set(),True)
+    return dict(sizes=sizes,projectFlash=sum(sizes.values()),projectTmp=tmp)
+
 def report():
     fs=shutil.disk_usage('/overlay')
     chips=[]
@@ -5079,10 +5243,7 @@ def report():
             try:row[key]=int((p/key).read_text())
             except (OSError,ValueError):pass
         chips.append(row)
-    paths=[P,Path('/etc/kolynchek-update')]
-    if Path('/usr/lib/cudy-vpn').is_dir():paths.append(Path('/usr/lib/cudy-vpn'))
-    sizes={str(p):sum(f.stat().st_size for f in p.rglob('*') if f.is_file() and not f.is_symlink()) for p in paths}
-    return dict(memory=memory(),total=fs.total,free=fs.free,used=fs.used,chips=chips,sizes=sizes,**platform())
+    return dict(memory=memory(),total=fs.total,free=fs.free,used=fs.used,chips=chips,**footprint(),**platform())
 def validate(c):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',c['host']):raise ValueError()
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}',c['user']):raise ValueError()
@@ -5171,6 +5332,62 @@ def action(op,x):
     pub=KEY.with_suffix('.pub')
     return dict(storage=report(),channel=u.channel(),busy=busy,nas=c,public=pub.read_text().strip() if pub.exists() else '',result=read(LOG,{}),tools=bool(shutil.which('ssh-keygen') and shutil.which('sftp')))
 if __name__=='__main__':execute(json.load(sys.stdin))
+BERYL_FILE
+mkdir -p "$W/root/usr/libexec"
+cat > "$W/root/usr/libexec/beryl_stream.py" <<'BERYL_FILE'
+"""Bounded JSON buffers for Xray configurations with large IP lists."""
+import hashlib,json,zlib
+
+def chunks(data,compact=False):
+    # The cache and routing revision use different JSON whitespace conventions.
+    sep=(',',':') if compact else (', ',': ')
+    comma,colon=(s.encode() for s in sep)
+    encoder=json.JSONEncoder(sort_keys=True,separators=sep)
+    def encode(x):
+        return encoder.encode(x).encode()
+    def walk(x):
+        # Only the routing subtree contains the large IP table. Let the
+        # standard C encoder handle small settings and outbound objects.
+        if isinstance(x,dict) and not ('routing' in x or 'rules' in x or 'ip' in x):
+            yield encode(x)
+        elif isinstance(x,dict):
+            yield b'{'
+            for i,k in enumerate(sorted(x)):
+                if i:yield comma
+                yield encode(k)+colon
+                yield from walk(x[k])
+            yield b'}'
+        elif isinstance(x,(list,tuple)):
+            yield b'['
+            if len(x)>1024 and isinstance(x[0],str):
+                for i in range(0,len(x),1024):
+                    if i:yield comma
+                    yield encode(x[i:i+1024])[1:-1]
+            else:
+                for i,v in enumerate(x):
+                    if i:yield comma
+                    yield from walk(v)
+            yield b']'
+        else:yield encode(x)
+    buf=bytearray()
+    for part in walk(data):
+        buf.extend(part)
+        if len(buf)>=32768:
+            yield bytes(buf)
+            buf.clear()
+    if buf:yield bytes(buf)
+
+def revision(data):
+    h=hashlib.sha256()
+    for block in chunks(data):h.update(block)
+    return h.hexdigest()[:16]
+
+def pack(data):
+    compressor=zlib.compressobj(1,zlib.DEFLATED,31)
+    out=bytearray()
+    for block in chunks(data,True):out.extend(compressor.compress(block))
+    out.extend(compressor.flush())
+    return bytes(out)
 BERYL_FILE
 mkdir -p "$W/root/usr/libexec"
 cat > "$W/root/usr/libexec/beryl_sync.py" <<'BERYL_FILE'
@@ -5809,7 +6026,7 @@ cat > "$W/root/usr/libexec/beryl_update.py" <<'BERYL_FILE'
 import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
-VERSION='3.0.0-r2'
+VERSION='3.0.1-r1'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -5872,13 +6089,28 @@ def lock():
         return None
     return f
 
+_versions={}
+def display_version(path):
+    # Display only. The installer always reads and verifies the actual release.
+    try:
+        st=path.stat()
+        key=(st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        cached=_versions.get(path)
+        if cached and cached[0]==key:return cached[1]
+        value=read(path).get('version','')
+        if not value:return ''
+        version(value)
+        _versions[path]=(key,value)
+        return value
+    except (OSError,ValueError,TypeError,AttributeError):return ''
+
 def status():
     f=lock()
     busy=f is None
     if f: f.close()
     info=read(RAM/'status')
-    latest=read(RAM/'release').get('version','')
-    previous=read(ROOT/'previous').get('version','')
+    latest=display_version(RAM/'release')
+    previous=display_version(ROOT/'previous')
     return dict(version=VERSION,busy=busy,latest=latest,previous=previous,
                 newer=bool(latest and version(latest)>version(VERSION)),
                 message=info.get('message',''))
@@ -5909,7 +6141,8 @@ def record(event):
 def install(script,v,enabled):
     record('start '+v)
     write(RAM/'install.sh',script)
-    run('sh',RAM/'install.sh',timeout=300)
+    try:run('sh',RAM/'install.sh',timeout=300)
+    finally:(RAM/'install.sh').unlink(missing_ok=True)
     for _ in range(45):
         try:
             state=json.loads(run('ubus','call','beryl','state',timeout=7))
@@ -5928,6 +6161,8 @@ def main(action):
             if version(read(RAM/'release')['version'])>version(VERSION):main('install')
         return
     if action=='check':
+        # The updater lock excludes any active install. Remove legacy scratch copies.
+        for name in ('check.sh','install.sh'):(RAM/name).unlink(missing_ok=True)
         raw=run('curl','-q','-fsS','--max-time','35','--max-filesize','2000000',FEED if channel()=='stable' else FEED.replace('release.json','release-beta.json'),timeout=40)
         data=json.loads(raw)
         verify(data)
@@ -5953,6 +6188,7 @@ def main(action):
         elif 'ОЗУ' in err:note('Недостаточно свободной ОЗУ для обновления Cudy.')
         else:note('Проверка Cudy не пройдена. Запустите установщик с --check через SSH.')
         return
+    finally:(RAM/'check.sh').unlink(missing_ok=True)
     current=read(ROOT/'current')
     old=local(current)
     if current['version']!=VERSION: raise ValueError()
@@ -7295,9 +7531,17 @@ cat > "$W/luci/usr/libexec/rpcd/beryl" <<'BERYL_FILE'
 import sys,json
 keys=['name','action','country','interval','url','sites']
 if sys.argv[1]=='list':
- print(json.dumps({'state':{},'apply':dict.fromkeys(keys,'')}))
+ print(json.dumps({'state':{'compact':False},'apply':dict.fromkeys(keys,'')}))
  sys.exit()
-import subprocess,ssl,http.client,base64
+if sys.argv[2]=='state':
+ try:
+  sys.path.insert(0,'/usr/libexec')
+  sys.dont_write_bytecode=True
+  import beryl_snapshot
+  compact=json.load(sys.stdin).get('compact') is True
+  print(beryl_snapshot.fetch(compact))
+  sys.exit()
+ except Exception:pass  # Compatibility path during startup or restart
 try:
  sys.path.insert(0,'/usr/libexec')
  sys.dont_write_bytecode=True
@@ -7316,15 +7560,6 @@ try:
    with open('/tmp/beryl-vpn/handover') as f:progress=json.load(f)
    print(json.dumps({k:progress.get(k) for k in ('busy','ok','target')}))
    sys.exit()
- import beryl_diag,beryl_probe,beryl_sites,beryl_update
- ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
- ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
- conn=http.client.HTTPSConnection(ip,9443,timeout=12,context=ctx)
- auth=base64.b64encode(b'admin:'+open('/etc/beryl/password','rb').read().strip()).decode()
- headers={'Authorization':'Basic '+auth,'X-Beryl':'1'}
- if sys.argv[2]=='state':
-  conn.request('GET','/state',headers=headers)
- else:
   if args.get('action','').startswith('plus_'):
    import beryl_plus
    print(json.dumps(beryl_plus.action(args['action'][5:],json.loads(args['sites']))))
@@ -7347,6 +7582,16 @@ try:
    import beryl_ts
    print(json.dumps(beryl_ts.manage(args['action'][3:],args.get('name',''))))
    sys.exit()
+ import subprocess,ssl,http.client,base64
+ import beryl_diag,beryl_probe,beryl_sites,beryl_update
+ ip=subprocess.check_output(['uci','get','network.lan.ipaddr']).decode().strip().split('/')[0]
+ ctx=ssl.create_default_context(cafile='/etc/beryl/cert')
+ conn=http.client.HTTPSConnection(ip,9443,timeout=12,context=ctx)
+ auth=base64.b64encode(b'admin:'+open('/etc/beryl/password','rb').read().strip()).decode()
+ headers={'Authorization':'Basic '+auth,'X-Beryl':'1'}
+ if sys.argv[2]=='state':
+  conn.request('GET','/state',headers=headers)
+ else:
   if args.get('action') in ('browser_ok','browser_undo'):
    ok=beryl_diag.browser_result(args.get('country'),args.get('name'),args['action']=='browser_ok')
    print(json.dumps({} if ok else {'error':'stale'}))
@@ -7375,22 +7620,8 @@ try:
  r=conn.getresponse()
  data=json.loads(r.read()) if r.status==200 else {'error':'settings'}
  if sys.argv[2]=='state':
-  data['update']=beryl_update.status()
-  if not data['update']['busy']: data['diag']=beryl_diag.state()
-  data['sites']=beryl_sites.load()
-  try: applied=beryl_probe.b.read('sites-state')
-  except (OSError,ValueError): applied={}
-  data['sites_status']=('off' if not data.get('enabled') else 'error' if applied.get('error')
-                        else 'active' if applied.get('applied')==data['sites'] else 'pending')
-  import beryl_catalog
-  beryl_catalog.state(data)
-  beryl_probe.state(data)
-  import beryl_ip
-  beryl_ip.state(data)
-  try:
-   import beryl_plus
-   data['plus']=beryl_plus.state()
-  except Exception:pass
+  import beryl_snapshot
+  beryl_snapshot.enrich(data)
  print(json.dumps(data))
 except Exception:
  print('{"error":"offline"}')
@@ -17714,6 +17945,7 @@ cat > "$W/luci/www/luci-static/resources/view/beryl.js" <<'BERYL_FILE'
 'require poll';
 'require ui';
 var state=rpc.declare({nobatch:true,object:'beryl',method:'state'});
+var brief301=rpc.declare({nobatch:true,object:'beryl',method:'state',params:['compact']});
 var writeSites=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['action','sites']});
 var apply=rpc.declare({nobatch:true,object:'beryl',method:'apply',params:['name','action','country','interval','url']});
 return view.extend({
@@ -18819,6 +19051,15 @@ return view.extend({
     const x=r.storage;
     const percent=Math.round(x.used*100/(x.used+x.free));
     out31.replaceChildren(E('p',{},[x.board,'OpenWrt '+x.release,x.compatible?'Совместимо':'Установка заблокирована'].join(' · ')),
+     ...(Number.isFinite(x.projectFlash)?[E('div',{style:'display:flex;flex-wrap:wrap;gap:12px;margin:12px 0'},[
+      E('div',{style:'flex:1 1 190px;padding:12px;border:1px solid #8885;border-radius:8px'},[
+       E('strong',{},'Kolynchek VPN · флеш'),E('div',{style:'font-size:1.55em;margin:5px 0'},bytes16(x.projectFlash)),
+       E('small',{},'Размер файлов до сжатия, включая Xray, DNSCrypt и резерв обновлений.')]),
+      E('div',{style:'flex:1 1 190px;padding:12px;border:1px solid #8885;border-radius:8px'},[
+       E('strong',{},'Kolynchek VPN · ОЗУ'),E('div',{style:'font-size:1.55em;margin:5px 0'},x.memory?'≈ '+bytes16(x.memory.anon+x.projectTmp):'Нет данных'),
+       E('small',{},'Анонимная память служб и файлы в /tmp ('+bytes16(x.projectTmp)+'). Без общего кеша и памяти ядра.')])
+     ]),E('small',{},'Общие системные пакеты и Tailscale в сумму проекта не входят. Фактическое место во флеш зависит от сжатия файловой системы.'),
+     E('h4',{},'Весь роутер')]:[]),
      E('strong',{},'Флеш · занято '+percent+'% · свободно '+bytes16(x.free)),
      E('progress',{value:percent,max:100,style:'width:100%'}),
      E('p',{},percent>=90?'⚠ Мало свободного места':percent>=80?'Заполнение выше 80%':''),
@@ -18833,7 +19074,7 @@ return view.extend({
       E('small',{},'SquashFS загружает блоки по мере обращения. Память процессов и файловый кеш учитываются отдельно.'),
       E('p',{},'Для обновления нужно 6 МиБ свободной флеш и 64 МиБ доступной ОЗУ. Это порог проверки перед установкой.'),
       E('p',{},x.free<6291456?'⚠ Недостаточно места во флеш':!x.memory?'Проверьте доступную ОЗУ':x.memory.available<67108864?'⚠ Недостаточно доступной ОЗУ':'Памяти для обновления достаточно')]:[]),
-    ...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
+    E('h4',{},'Файлы проекта'),...Object.entries(x.sizes).map(([k,v])=>E('div',{},k+' · '+bytes16(v))),
      ...x.chips.map(u=>E('p',{},u.name+' · максимум стираний блока '+(u.max_ec??'—')+' · плохих блоков '+(u.bad_peb_count??'—')+' · резерв '+(u.reserved_for_bad??'—')+(u.ro_mode?' · Только чтение':''))),
      E('small',{},x.chips.length?'UBI показывает счётчики блоков. Оставшийся ресурс зависит от микросхемы.':'Прошивка не предоставляет счётчики UBI.'));
     key31.value=r.public||'';
@@ -19636,7 +19877,10 @@ return view.extend({
   const panels=pages.map(([label,children])=>E('section',{'aria-label':label,style:'padding:14px 0'},children));
   const links=pages.map(([label],i)=>E('button',{type:'button',class:'btn',click:()=>selectTab(i)},label));
   const vpnActions=E('div',{style:'border-top:1px solid #8885;padding-top:12px'},[E('div',{style:group},[start,stop,refresh,more]),extra]);
+  let detail301=false;
   function selectTab(index){
+   detail301=pages[index][0]==='Диагностика';
+   if(detail301)state().then(s=>{if(detail301)update(s,false)}).catch(()=>{});
    if(pages[index][0]==='Настройки')storage31('status');
    if(pages[index][0]==='Telegram'&&!loaded30)tgCall30('status');
    active23=pages[index][0]==='Роутеры';if(!active23){rolesPanel29.open=false;pair.value='';history211.open=false;map210.open=false;reset211();reset210();sources210=[];clear29();pass28.value="";++serial23;clearTimeout(timer23)}
@@ -19657,9 +19901,14 @@ return view.extend({
   }
   update(data,true);
   selectTab(data.current?0:2);
-  poll.add(poll16,5);
-  poll.add(function(){if(tsActive)return tsCall('status')},4);
-  poll.add(function(){return state().then(function(s){update(s,false)})},4);
+  poll.add(function(){if(!document.hidden)return poll16()},5);
+  poll.add(function(){if(tsActive&&!document.hidden)return tsCall('status')},4);
+  poll.add(function(){if(document.hidden)return;
+   const full=detail301;
+   return (full?state():brief301(true)).then(function(s){
+    if(!full&&last?.diag&&s&&!s.diag)s.diag=last.diag;
+    update(s,false)
+   })},4);
   root29.append(css29,E('div',{style:group+';justify-content:space-between'},[E('h2',{},'Kolynchek VPN'),theme29]),status,
    E('nav',{'aria-label':'Kolynchek VPN',style:group+';gap:3px;border-bottom:1px solid #8885'},links),
    ...panels,vpnActions);
@@ -19698,7 +19947,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 3.0.0-r2'
+logstep 'Начало установки 3.0.1-r1'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
