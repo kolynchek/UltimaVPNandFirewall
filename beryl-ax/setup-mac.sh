@@ -34,7 +34,7 @@ ip=${ip:-192.168.8.1}
 printf '%s\n' "$ip" | awk -F. 'NF!=4{exit 1} {for(i=1;i<=4;i++)if($i==""||$i>255||$i~/^0[0-9]/)exit 1}' || die 'Неверный IPv4.'
 tmp=$(mktemp -d /tmp/kolynchek.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
-sha=fcfb06cea3e9c80e5d53071179ee7e0aa1e72066754c8936a1f2d582a9ab11f8
+sha=0ec9455c9cc124d89ecacee9472509855c004fd660f53a8f50968119be368218
 cat > "$tmp/router.sh" <<'KOLYNCHEK_EMBEDDED_ROUTER_SH'
 #!/bin/sh
 # Kolynchek VPN | OpenWrt 24.10 (opkg) and 25.12 (apk)
@@ -75,7 +75,7 @@ if [ "$edition" = --light ]; then
  ltmp=$(mktemp /tmp/kol-light.XXXXXX)
  trap 'rm -f "$ltmp"' EXIT
  wget -qO "$ltmp" https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/install-light.sh || die 'Не удалось скачать Light'
- [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '057ab9182b10b1a8aefc7c8e7545fd4646a9c00a54edb5ec69e50864f8b0f8d0' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
+ [ "$(sha256sum "$ltmp" | cut -d" " -f1)" = '539003ae48a448d0d06a6dc050b23d58a36b607224c3bca7ee2f210a6232d054' ] || die 'Версии установщиков не совпали. Скачайте свежую версию.'
  sh "$ltmp" "$@"
  exit
 fi
@@ -272,7 +272,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='3.1.0-r1'
+version='3.1.0-r3'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -317,7 +317,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 3.1.0-r1
+pkgver = 3.1.0-r3
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -331,7 +331,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-3.1.0-r1.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-3.1.0-r3.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -6161,7 +6161,7 @@ import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp,
 from pathlib import Path
 
 from beryl_build import LIGHT
-VERSION='3.1.0-r1'
+VERSION='3.1.0-r3'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -6317,7 +6317,9 @@ def main(action):
         if available(data['version']):
             from beryl_devices import write as save30
             save30(CONF/'tg-version',data['version'])
-        note('Обновление доступно' if version(data['version'])>version(VERSION) else 'Установлена актуальная версия')
+        if available(data['version']):
+            note(('Доступен переход на Light' if channel()=='light' else 'Доступен возврат к полной версии') if LIGHT!=(channel()=='light') else 'Обновление доступно')
+        else:note('Установлена актуальная версия')
         return
     target=read(RAM/'release' if action=='install' else ROOT/'previous')
     script=verify(target) if action=='install' else local(target)
@@ -20300,7 +20302,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки 3.1.0-r1'
+logstep 'Начало установки 3.1.0-r3'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
