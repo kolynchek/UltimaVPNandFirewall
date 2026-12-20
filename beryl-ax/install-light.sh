@@ -219,7 +219,7 @@ import gzip, hashlib, io, pathlib, sys, tarfile
 base=pathlib.Path(sys.argv[1])
 ipk=sys.argv[2:3]==['opkg']
 compact=sys.argv[3:]==['1'] and not ipk
-version='3.2.0-r2'
+version='3.2.1-r2'
 def archive(items):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tar:
@@ -264,7 +264,7 @@ Description: Kolynchek VPN for OpenWrt
         (base/f'{name}_{version}_all.ipk').write_bytes(archive({'debian-binary':b'2.0\n','control.tar.gz':archive({'control':control.encode()}),'data.tar.gz':payload}))
         return
     info=f"""pkgname = {name}
-pkgver = 3.2.0-r2
+pkgver = 3.2.1-r2
 pkgdesc = Kolynchek VPN for OpenWrt 25
 arch = noarch
 license = custom
@@ -278,7 +278,7 @@ size = {sum((f.stat().st_size+4095)//4096*4096 for f in files)}
         meta.size=len(info.encode())
         tar.addfile(meta,io.BytesIO(info.encode()))
         end=buf.tell()
-    (base/(name+'-3.2.0-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
+    (base/(name+'-3.2.1-r2.apk')).write_bytes(gzip.compress(buf.getvalue()[:end],mtime=0)+payload)
 build('beryl-vpn','root','python3 xray-core dnscrypt-proxy2 curl ca-bundle openssl-util ip-full firewall4 kmod-nft-tproxy')
 build('luci-app-beryl','luci','beryl-vpn luci-base')
 BERYL_FILE
@@ -1107,6 +1107,14 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, unquote_plus
 D=Path('/tmp/beryl-vpn')
 os.umask(0o077)
+def has_listener(path):
+    # Skip established connections and remote ports during Xray startup.
+    with path.open('rb',buffering=4096) as lines:
+        for line in lines:
+            fields=line.split(None,4)
+            if len(fields)>=4 and fields[3]==b'0A' and fields[1].endswith(b':3039'):return True
+    return False
+
 def save(name,obj):
     fd,p=tempfile.mkstemp(dir=D)
     try:
@@ -1453,7 +1461,7 @@ def main():
                         if child.poll() is not None:
                             child=None
                             raise RuntimeError()
-                        if any(':3039 ' in Path('/proc/net/'+proto).read_text() for proto in ('tcp','tcp6')):
+                        if any(has_listener(Path('/proc/net/'+proto)) for proto in ('tcp','tcp6')):
                             break
                         time.sleep(.1)
                     stage('routes')
@@ -4542,7 +4550,7 @@ import zlib,gzip,base64, fcntl, hashlib, json, os, re, shutil, subprocess as sp,
 from pathlib import Path
 
 from beryl_build import LIGHT
-VERSION='3.2.0-r2'
+VERSION='3.2.1-r2'
 FEED='https://raw.githubusercontent.com/kolynchek/UltimaVPNandFirewall/main/beryl-ax/release.json'
 ROOT=Path('/etc/kolynchek-update')
 RAM=Path('/tmp/kolynchek-update')
@@ -5306,7 +5314,24 @@ def marketplace(host,network=False):
 
 def service(host,tunnel):
     if not tunnel and host in ('www.wildberries.ru','www.avito.ru'):return marketplace(host)
-    code,msg=https('https://'+host+('/report_mapping' if host=='redirector.googlevideo.com' else '/'),tunnel)
+    try:
+        code,msg=https('https://'+host+('/report_mapping' if host=='redirector.googlevideo.com' else '/'),tunnel)
+    except sp.CalledProcessError as e:
+        # Some OpenWrt mbedTLS builds cannot parse the bank certificate.
+        # Retry only direct bank probes, using the same CA and hostname checks.
+        if tunnel or e.returncode!=35 or not bank_ca(host):raise
+        import ssl,http.client
+        started=time.monotonic()
+        try:
+            ctx=ssl.create_default_context(cafile=bank_ca(host)[1])
+            conn=http.client.HTTPSConnection(host,timeout=6,context=ctx)
+            try:
+                conn.request('GET','/')
+                code=conn.getresponse().status
+            finally:conn.close()
+        except ssl.SSLCertVerificationError:return False,'Ошибка сертификата'
+        except (OSError,http.client.HTTPException):return False,'Ошибка HTTPS при повторной проверке'
+        msg=f'HTTP {code} · {round((time.monotonic()-started)*1000)} мс · OpenSSL'
     return verdict(code),msg
 
 def safe(fn):
@@ -10812,7 +10837,7 @@ chmod 700 "$logdir"
 journal="$logdir/installer.log"
 logstep() { echo "$(date +%T) $1" >>"$journal"; }
 if [ ! -f "$journal" ] || [ "$(wc -c <"$journal")" -gt 16384 ]; then : >"$journal"; fi
-logstep 'Начало установки Light 3.2.0-r2'
+logstep 'Начало установки Light 3.2.1-r2'
 oldpid=$(cat /var/run/beryl.pid 2>/dev/null || :)
 case "$oldpid" in *[!0-9]*|'') oldpid= ;; esac
 for f in settings sites devices via.json preferences groups.json protection.json link.json; do
